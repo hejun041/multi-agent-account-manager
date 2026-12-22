@@ -93,7 +93,7 @@ jobs:
           app="$dir/叠号.app"
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
-          lipo -verify_arch x86_64 "$app/Contents/MacOS/multi-agent-account-manager"
+          lipo "$app/Contents/MacOS/multi-agent-account-manager" -verify_arch x86_64
           COPYFILE_DISABLE=1 tar -czf out/diehao-intel.app.tar.gz -C "$dir" 叠号.app
           COPYFILE_DISABLE=1 tar -czf out/retry-intel.tar.gz -C out diehao-retry
           rm out/diehao-retry

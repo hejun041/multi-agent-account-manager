@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
  check(info['CFBundleIdentifier']=='com.ldjx.accountmanager' and info['CFBundleShortVersionString']==m['version'],'unexpected bundle metadata')
  subprocess.run(['codesign','--verify','--deep','--strict','--verbose=2',app],check=True)
  for x in [exe,app/'Contents/MacOS/sing-box','diehao-retry']:
-  subprocess.run(['lipo','-verify_arch','x86_64',x],check=True)
+  subprocess.run(['lipo',x,'-verify_arch','x86_64'],check=True)
  dst=out/('叠号社区版-'+m['version']+'-Intel-'+commit[:7])
  check(not dst.is_symlink(),'Unexpected destination link')
  dst.mkdir(mode=0o700,exist_ok=True)

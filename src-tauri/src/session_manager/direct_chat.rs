@@ -1909,6 +1909,7 @@ impl SessionManager {
               &cu_settings,
               &mcp_servers,
               include_desktop_tools,
+              Some(crate::desktop_trace::Trace { app: app_handle, message: assistant_msg_id }),
               move |step, max_steps, action, partial| {
                 let _ = tauri::Emitter::emit(
                   &app_prog_ev,

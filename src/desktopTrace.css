@@ -1,0 +1,12 @@
+.desktop-trace { font-size:13px; line-height:1.55; margin:0 0 6px; overflow-wrap:anywhere; }
+.desktop-trace summary { cursor:pointer; color:var(--accent, #529af1); padding:3px 0; width:fit-content; }
+.desktop-trace .dt-row { border-inline-start:2px solid var(--accent, #529af1); padding:3px 0 3px 10px; margin-bottom:6px; }
+.desktop-trace .dt-line { display:flex; align-items:baseline; gap:7px; flex-wrap:wrap; }
+.desktop-trace .dt-phase { font-size:11px; border:1px solid; border-radius:6px; padding:0 5px; }
+.desktop-trace .dt-running { color:var(--accent, #529af1); }
+.desktop-trace .dt-waiting, .desktop-trace .dt-denied { color:#da9220; }
+.desktop-trace .dt-failed { color:#eb6262; }
+.desktop-trace .dt-purpose { margin-top:5px; }
+.desktop-trace .dt-purpose b { margin-right:8px; opacity:.76; font-weight:500; }
+.desktop-trace .dt-list { max-height:300px; overflow:auto; overscroll-behavior:contain; padding-top:5px; }
+.desktop-trace pre { white-space:pre-wrap; word-break:break-all; font:12px/1.6 ui-monospace,monospace; padding:8px; border-radius:6px; max-height:200px; overflow:auto; background:rgba(127,127,127,.13); margin:3px 0; user-select:text; }

@@ -1,4 +1,6 @@
 /// <reference types="vite/client" />
+import { recordToolActivity, renderToolActivity, type ToolActivity } from "./desktopTrace";
+import "./desktopTrace.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
@@ -15738,6 +15740,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   <div class="group-msg-main">
                     ${metaParts ? `<div class="group-msg-meta">${metaParts}</div>` : ""}
                     <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
+                      ${renderToolActivity(msg.id, msg.status)}
                       ${bodyContent}
                       ${approvalHtml}
                       ${noteActionsHtml}
@@ -30980,6 +30983,21 @@ async function bootstrap(): Promise<void> {
       }),
       3000,
       "listen:ai-reply-notify"
+    ),
+    withBootTimeout(
+      listen<[string, ToolActivity]>("direct-tool-trace", ({ payload: [id, entry] }) => {
+        recordToolActivity(id, entry);
+        const bubble = document.querySelector<HTMLElement>(
+          `.cue-direct-stage .group-msg[data-msg-id="${CSS.escape(id)}"] .group-bubble, .cue-direct-modal .group-msg[data-msg-id="${CSS.escape(id)}"] .group-bubble`
+        );
+        if (!bubble) return;
+        const old = bubble.querySelector(".desktop-trace");
+        const html = renderToolActivity(id, "streaming");
+        if (old) old.outerHTML = html;
+        else bubble.insertAdjacentHTML("afterbegin", html);
+      }, { target: "manager" }),
+      3000,
+      "listen:direct-tool-trace"
     ),
     withBootTimeout(
       listen<DesktopControlProgressPayload>("desktop-control-progress", (event) => {

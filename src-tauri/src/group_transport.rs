@@ -643,6 +643,7 @@ pub async fn execute_openai_computer_use_loop<FP, FA>(
   settings: &ComputerUseSettings,
   mcp_servers: &[crate::storage::McpServerConfig],
   include_desktop_tools: bool,
+  trace: Option<crate::desktop_trace::Trace<'_>>,
   mut on_progress: FP,
   mut on_request_approval: FA,
 ) -> Result<String, String>
@@ -727,7 +728,7 @@ where
   } else {
     system_prompt.trim()
   };
-  let full_sys = if include_desktop_tools {
+  let mut full_sys = if include_desktop_tools {
     format!(
       "{base_sys}\n\n当前操作系统：{os_label}。\n\
       你可以使用桌面控制工具操作当前电脑。关键规范：\n\
@@ -746,6 +747,7 @@ where
     )
   };
 
+  if trace.is_some() { full_sys.push_str(crate::desktop_trace::GUIDE); }
   let mut messages: Vec<Value> = vec![
     serde_json::json!({
       "role": "system",
@@ -922,11 +924,12 @@ where
       return Ok(append_sent_files_markdown(base, &sent_files));
     }
 
+    let purpose_msg = messages.len();
     messages.push(msg_obj);
     let mut pending_screenshots: Vec<Value> = Vec::new();
     let mut has_new_image = false;
 
-    for tc in tool_calls {
+    for (index, tc) in tool_calls.into_iter().enumerate() {
       if is_emergency_stopped() {
         return Ok(format!(
           "{}\n\n已触发急停，桌面控制任务已中止。",
@@ -977,8 +980,12 @@ where
         }
       };
 
+      let mut entry = crate::desktop_trace::Action::new(
+        step, index, &messages[purpose_msg], &tool_name, &args_val, &summary,
+      );
       let mut approved = true;
       if need_approval {
+        entry.report(trace.as_ref(), "waiting");
         let step_lbl = format_step_label(step, current_limit);
         on_progress(step_u8, lim_u8, format!("等待确认：{summary}"), trace_log.join("\n"));
         let approval_req = DirectApprovalRequest {
@@ -1044,6 +1051,7 @@ where
       };
 
       if !approved {
+        entry.report(trace.as_ref(), "denied");
         trace_log.push(format!("• [步骤 {step}] 已拒绝：{compact_summary}"));
         let step_lbl = format_step_label(step, current_limit);
         on_progress(
@@ -1068,6 +1076,7 @@ where
         repeat_count = 1;
       }
       if repeat_count >= 4 {
+        entry.report(trace.as_ref(), "stopped");
         return Ok(format!(
           "{}\n\n检测到连续 4 次重复调用同一动作（{}），已自动熔断防止死循环，请检查目标窗口状态或给出进一步指示。",
           trace_log.join("\n"),
@@ -1084,6 +1093,7 @@ where
         compact_summary.clone(),
         format!("{loop_action_prefix}（{step_lbl}）：{compact_summary}"),
       );
+      entry.report(trace.as_ref(), "running");
       let exec_res = if let Some(ref b) = mcp_binding {
         mcp_pool
           .call_tool(b, args_val.clone())
@@ -1104,6 +1114,7 @@ where
       } else {
         Err("当前未开启桌面控制，仅允许调用已接入的 MCP 扩展工具。".to_string())
       };
+      entry.report(trace.as_ref(), if exec_res.is_ok() { "done" } else { "failed" });
       match exec_res {
         Ok(out) => {
           consecutive_failures = 0;

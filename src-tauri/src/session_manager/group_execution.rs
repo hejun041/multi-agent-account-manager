@@ -1448,6 +1448,7 @@ impl SessionManager {
               &cu_settings,
               &mcp_servers,
               include_desktop_tools,
+              None,
               move |step, max_steps, action, partial| {
                 let _ = app_prog_ev.emit(
                   "desktop-control-progress",

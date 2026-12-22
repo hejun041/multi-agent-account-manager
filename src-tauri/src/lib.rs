@@ -1,6 +1,8 @@
 #[cfg(desktop)]
 mod browser_bridge;
 mod desktop_tools;
+#[cfg(desktop)]
+mod desktop_trace;
 mod doc_extract;
 mod extensions;
 mod group_orchestrator;

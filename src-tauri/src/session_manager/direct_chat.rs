@@ -1258,6 +1258,14 @@ impl SessionManager {
           };
           (m, topic_thread_url)
         };
+      // The progress channel can drain after the desktop approval was saved.
+      // Only an explicit resolution may remove that pending request.
+      if !persist && status == GroupReplyStatus::Streaming && pending_approval.is_none()
+        && msg.status == GroupReplyStatus::WaitingApproval
+        && msg.pending_approval.as_ref().is_some_and(|request| request.provider == "desktop")
+      {
+        return;
+      }
       let text_only = !persist && msg.status == GroupReplyStatus::Streaming && status == msg.status
         && !msg.content.trim().is_empty() && content.as_ref().is_some_and(|text| !text.trim().is_empty())
         && error.is_none() && media.is_none() && pending_approval.is_none()

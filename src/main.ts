@@ -15597,7 +15597,14 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   const directChat: CueDirectChatRecord | undefined = (state.cueDirectChats ?? []).find(
     (c) => (c.providerId ?? "cue") === cfg.providerId && c.accountUuid === cfg.uuid
   );
-  const allMessages = directChat?.messages ?? [];
+  // A late desktop progress update can leave a pending approval marked streaming.
+  // Preserve the original snapshot and the existing manual decision handler.
+  const allMessages = (directChat?.messages ?? []).map((msg): GroupChatMessage =>
+    msg.role === "assistant" && msg.status === "streaming" &&
+    msg.pendingApproval?.provider === "desktop" && msg.pendingApproval.options?.length
+      ? { ...msg, status: "waiting_approval" }
+      : msg
+  );
   const q = directSearchQuery.trim().toLowerCase();
   const draftKey = `${cfg.providerId}:${cfg.uuid}`;
   const owner = `direct:${draftKey}:${directChat?.activeTopicId ?? ""}`;

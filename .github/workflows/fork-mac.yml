@@ -51,7 +51,7 @@ jobs:
   build:
     needs: sync
     if: needs.sync.outputs.sha != ''
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
@@ -82,7 +82,8 @@ jobs:
           go test -race -count=1 ./...
           go vet ./...
           mkdir -p ../../out
-          CGO_ENABLED=1 GOARCH=amd64 CC="clang -arch x86_64" go build -trimpath -o ../../out/diehao-retry .
+          test "$(uname -m)" = x86_64
+          go build -trimpath -o ../../out/diehao-retry .
       - name: Build Intel Mac community app
         run: npm run tauri -- build --target x86_64-apple-darwin --bundles app --config src-tauri/tauri.desktop.conf.json --ci
       - name: Sign locally and verify
@@ -97,7 +98,7 @@ jobs:
           COPYFILE_DISABLE=1 tar -czf out/retry-intel.tar.gz -C out diehao-retry
           rm out/diehao-retry
           node -p "require('./package.json').version" > out/version
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: intel
           path: out/

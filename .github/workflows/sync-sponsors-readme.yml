@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   sync:
+    if: github.repository == 'ldjx7/multi-agent-account-manager'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

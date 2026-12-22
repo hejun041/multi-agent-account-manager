@@ -1,0 +1,131 @@
+name: Fork macOS
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "23 */6 * * *"
+permissions:
+  contents: read
+concurrency:
+  group: fork-mac
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'hejun041/multi-agent-account-manager'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.sync.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream=ldjx7/multi-agent-account-manager
+          tag=$(gh api "repos/$upstream/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git fetch --no-tags "https://github.com/$upstream.git" "refs/tags/$tag"
+          tip=$(git rev-parse 'FETCH_HEAD^{commit}')
+          if ! git merge-base --is-ancestor "$tip" HEAD; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git merge --no-ff "$tip" -m "Merge upstream release $tag"
+            git push origin HEAD:main
+          fi
+          sha=$(git rev-parse HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            last=$(gh release view --json targetCommitish --jq .targetCommitish 2>/dev/null || true)
+            [[ "$last" != "$sha" ]] || exit 0
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.sha != ''
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: tools/retry/go.mod
+          cache: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+          cache-on-failure: true
+      - run: npm ci
+      - run: node scripts/fetch-sing-box.mjs --targets x86_64-apple-darwin
+      - name: Check and package optional retry service
+        working-directory: tools/retry
+        run: |
+          go test -race -count=1 ./...
+          go vet ./...
+          mkdir -p ../../out
+          CGO_ENABLED=1 GOARCH=amd64 CC="clang -arch x86_64" go build -trimpath -o ../../out/diehao-retry .
+      - name: Build Intel Mac community app
+        run: npm run tauri -- build --target x86_64-apple-darwin --bundles app --config src-tauri/tauri.desktop.conf.json --ci
+      - name: Sign locally and verify
+        run: |
+          set -euo pipefail
+          dir=src-tauri/target/x86_64-apple-darwin/release/bundle/macos
+          app="$dir/叠号.app"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          lipo -verify_arch x86_64 "$app/Contents/MacOS/multi-agent-account-manager"
+          COPYFILE_DISABLE=1 tar -czf out/diehao-intel.app.tar.gz -C "$dir" 叠号.app
+          COPYFILE_DISABLE=1 tar -czf out/retry-intel.tar.gz -C out diehao-retry
+          rm out/diehao-retry
+          node -p "require('./package.json').version" > out/version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intel
+          path: out/
+          retention-days: 5
+  release:
+    runs-on: ubuntu-latest
+    needs: [sync, build]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: intel
+      - name: Publish checksummed Mac update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.sync.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ver=$(cat version)
+          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="mac-$ver-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          page="https://github.com/$GH_REPO/releases"
+          file=diehao-intel.app.tar.gz
+          note="Intel Mac 社区版 · 本机执行记录与目的摘要 · 无官方闭源扩展 · $SHA"
+          jq -n --arg version "$ver" --arg notes "$note" --arg page "$page/tag/$tag" \
+            --arg url "$page/download/$tag/$file" --arg file "$file" \
+            --arg hash "$(sha256sum "$file" | cut -d' ' -f1)" --argjson size "$(stat -c%s "$file")" \
+            '{version:$version,notes:$notes,pub_date:(now|todate),release_page_url:$page,platforms:{macos:{url:$url,filename:$file,sha256:$hash,size:$size}}}' > latest.json
+          sha256sum *.tar.gz latest.json > SHA256SUMS
+          gh release create "$tag" --target "$SHA" --title "叠号 $ver · Intel Mac #$GITHUB_RUN_NUMBER" --notes "$note" --latest "$file" retry-intel.tar.gz latest.json SHA256SUMS

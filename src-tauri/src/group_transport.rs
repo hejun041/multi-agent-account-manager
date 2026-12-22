@@ -686,7 +686,9 @@ where
   }
   let (mcp_schemas, mcp_bindings, mcp_warnings) = mcp_pool.discover_enabled_tools(mcp_servers).await;
   let tools = if include_desktop_tools {
-    crate::mcp_bridge::build_openai_tool_schemas_with_mcp(&desktop_tool_schemas(), &mcp_schemas)
+    let mut desktop = desktop_tool_schemas();
+    if trace.is_some() { crate::desktop_trace::add_purpose_field(&mut desktop); }
+    crate::mcp_bridge::build_openai_tool_schemas_with_mcp(&desktop, &mcp_schemas)
   } else {
     mcp_schemas.clone()
   };
@@ -954,9 +956,12 @@ where
         .get("arguments")
         .and_then(|v| v.as_str())
         .unwrap_or("{}");
-      let args_val: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+      let mut args_val: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
 
       let mcp_binding = mcp_bindings.get(&tool_name).cloned();
+      let display_purpose = if trace.is_some() && mcp_binding.is_none() && tool_name.starts_with("desktop_") {
+        crate::desktop_trace::take_purpose(&mut args_val)
+      } else { None };
       let risk = if mcp_binding.is_some() {
         DesktopToolRisk::Gui
       } else {
@@ -983,6 +988,12 @@ where
       let mut entry = crate::desktop_trace::Action::new(
         step, index, &messages[purpose_msg], &tool_name, &args_val, &summary,
       );
+      if let Some(purpose) = display_purpose {
+        if entry.source != "summary" {
+          entry.purpose = purpose;
+          entry.source = "model";
+        }
+      }
       let mut approved = true;
       if need_approval {
         entry.report(trace.as_ref(), "waiting");
@@ -1114,7 +1125,7 @@ where
       } else {
         Err("当前未开启桌面控制，仅允许调用已接入的 MCP 扩展工具。".to_string())
       };
-      entry.report(trace.as_ref(), if exec_res.is_ok() { "done" } else { "failed" });
+      entry.finish(trace.as_ref(), exec_res.as_ref().ok().map(|out| out.text.as_str()));
       match exec_res {
         Ok(out) => {
           consecutive_failures = 0;

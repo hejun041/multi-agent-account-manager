@@ -9,7 +9,7 @@ permissions:
   contents: read
 concurrency:
   group: fork-mac
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   sync:
@@ -20,7 +20,7 @@ jobs:
     outputs:
       sha: ${{ steps.sync.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
@@ -43,7 +43,7 @@ jobs:
           fi
           sha=$(git rev-parse HEAD)
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            last=$(gh release view --json targetCommitish --jq .targetCommitish 2>/dev/null || true)
+            last=$(gh release view --json body --jq .body 2>/dev/null | awk '{print $NF}' || true)
             [[ "$last" != "$sha" ]] || exit 0
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
@@ -51,10 +51,10 @@ jobs:
   build:
     needs: sync
     if: needs.sync.outputs.sha != ''
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.sync.outputs.sha }}
           persist-credentials: false
@@ -74,6 +74,7 @@ jobs:
           workspaces: ./src-tauri -> target
           cache-on-failure: true
       - run: npm ci
+      - run: node scripts/check-trace.mjs
       - run: node scripts/fetch-sing-box.mjs --targets x86_64-apple-darwin
       - name: Check and package optional retry service
         working-directory: tools/retry
@@ -96,7 +97,7 @@ jobs:
           COPYFILE_DISABLE=1 tar -czf out/retry-intel.tar.gz -C out diehao-retry
           rm out/diehao-retry
           node -p "require('./package.json').version" > out/version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: intel
           path: out/
@@ -107,7 +108,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: intel
       - name: Publish checksummed Mac update

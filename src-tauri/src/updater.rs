@@ -455,7 +455,11 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
 
   let release: GithubRelease =
     serde_json::from_str(&body).map_err(|e| format!("解析更新信息失败: {e}"))?;
-  let latest_version = clean_version(&release.tag_name).to_string();
+  // Fork tags are mac-X.Y.Z-run-attempt. Keep the upstream version for comparison.
+  let tag = release.tag_name.strip_prefix("mac-")
+    .and_then(|s| s.split_once('-').map(|(version, _)| version))
+    .unwrap_or(&release.tag_name);
+  let latest_version = clean_version(tag).to_string();
   let has_update = is_newer_version(&current_version, &latest_version);
   let asset = select_github_asset(&release.assets, platform_key);
 

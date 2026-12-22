@@ -26,7 +26,28 @@ impl Trace<'_> {
   }
 }
 
-pub const GUIDE: &str = "\n每轮使用工具时，随 tool_calls 在公开的 content 首行写「目的：」和一句简短中文，说明本轮要解决什么问题。不要输出私密推理、凭据、命令原文或工具结果。不要单独发一轮说明。最终答复无需此前缀。";
+pub const GUIDE: &str = "\n使用桌面工具时，在 display_purpose 中用一句简短中文向用户说明本次操作的目的。其它工具可随 tool_calls 在公开 content 首行写「目的：」和说明。不要输出私密推理、凭据、命令原文或工具结果。不要单独发一轮说明。最终答复无需此前缀。";
+
+// Decorate only the built-in desktop schemas, never external MCP contracts.
+pub fn add_purpose_field(tools: &mut [Value]) {
+  for tool in tools {
+    let Some(params) = tool.pointer_mut("/function/parameters") else { continue };
+    if !params["properties"].is_object() { continue; }
+    params["properties"]["display_purpose"] = serde_json::json!({
+      "type":"string", "description":"一句简短中文，公开说明这次操作要解决什么问题，不含凭据、隐私或内部推理。"
+    });
+    if params["required"].is_null() { params["required"] = serde_json::json!([]); }
+    if let Some(required) = params["required"].as_array_mut() {
+      required.push(Value::from("display_purpose"));
+    }
+  }
+}
+
+pub fn take_purpose(args: &mut Value) -> Option<String> {
+  let value = args.as_object_mut()?.remove("display_purpose")?;
+  let text = value.as_str()?.trim();
+  (!text.is_empty() && safe_text(text)).then(|| clip(text, 200))
+}
 
 fn clip(s: &str, limit: usize) -> String {
   let mut chars = s.chars();
@@ -73,6 +94,17 @@ impl Action {
     Self { step, index, phase: "waiting", purpose, source, label: clip(label, 300), command }
   }
 
+  pub fn finish(&mut self, trace: Option<&Trace<'_>>, output: Option<&str>) {
+    let code = output.filter(|_| self.command.is_some())
+      .and_then(|s| s.lines().next()?.strip_prefix("exit_code=")?.parse::<i32>().ok());
+    if let Some(n) = code { self.label.push_str(&format!(" · 退出码 {n}")); }
+    self.report(trace, match (output, code) {
+      (None, _) => "failed",
+      (_, Some(n)) if n != 0 => "failed",
+      _ => "done",
+    });
+  }
+
   pub fn report(&mut self, trace: Option<&Trace<'_>>, phase: &'static str) {
     self.phase = phase;
     if let Some(t) = trace { t.emit(self); }
@@ -84,6 +116,19 @@ mod tests {
   use super::*;
   use serde_json::json;
 
+  #[test]
+  fn purpose_is_display_only() {
+    let mut tools = [json!({"function":{"parameters":{"properties":{},"required":["command"]}}})];
+    add_purpose_field(&mut tools);
+    assert_eq!(tools[0]["function"]["parameters"]["required"], json!(["command","display_purpose"]));
+    let mut args = json!({"command":"ls","display_purpose":"查看目录"});
+    assert_eq!(take_purpose(&mut args).as_deref(), Some("查看目录"));
+    assert_eq!(args,json!({"command":"ls"}));
+    let mut action = Action::new(1,0,&json!({}),"desktop_shell",&args,"");
+    action.finish(None,Some("exit_code=1\nSTDERR:\nprivate"));
+    assert_eq!(action.phase,"failed");
+    assert!(!serde_json::to_string(&action).unwrap().contains("private"));
+  }
   #[test]
   fn only_explicit_public_fields() {
     let mut msg = json!({"reasoning_content":"hidden","reasoning":"hidden","content":"unmarked"});

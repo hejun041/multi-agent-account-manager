@@ -1285,6 +1285,20 @@ async fn focus_manager_webview(webview: tauri::Webview) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_muse_network_url(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  url: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以打开 Muse 互联链接".to_string());
+  }
+  mgr.open_muse_network_url(&app, &uuid, url).await
+}
+
+#[tauri::command]
 async fn set_ui_zoom(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3773,7 +3787,7 @@ fn try_forward_cue_callback_from_cli() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-  let _ = rustls::crypto::ring::default_provider().install_default();
+  let _ = crate::platform::default_rustls_crypto_provider().install_default();
   #[cfg(desktop)]
   if try_forward_cue_callback_from_cli() {
     return;
@@ -3789,6 +3803,35 @@ pub fn run() {
     });
 
   let builder = tauri::Builder::default();
+
+  #[cfg(desktop)]
+  let builder = builder.register_uri_scheme_protocol("musespace", |_ctx, req| {
+    let raw_path = req.uri().path();
+    let token = raw_path.strip_prefix("/preview/").unwrap_or("").trim();
+    if let Some(html) = protocol_muse::lookup_muse_space_preview_html(token) {
+      tauri::http::Response::builder()
+        .status(200)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .header(
+          "Content-Security-Policy",
+          "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: data: blob:; style-src 'unsafe-inline' https: data: blob:; img-src https: data: blob:; font-src https: data: blob:; media-src https: data: blob:; connect-src https: data: blob:; frame-src 'none'; form-action 'none'; base-uri 'none';",
+        )
+        .body(html.into_bytes())
+        .unwrap_or_else(|_| {
+          tauri::http::Response::builder()
+            .status(500)
+            .body(b"preview response error".to_vec())
+            .expect("static response")
+        })
+    } else {
+      tauri::http::Response::builder()
+        .status(404)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .body(b"Muse Space preview not found".to_vec())
+        .expect("static 404 response")
+    }
+  });
 
   #[cfg(desktop)]
   let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -3961,8 +4004,11 @@ pub fn run() {
               .disable_drag_drop_handler()
               .on_navigation(|url| {
                 url.as_str() == "about:blank"
+                  || url.as_str() == "about:srcdoc"
                   || url.scheme() == "tauri"
+                  || url.scheme() == "musespace"
                   || url.domain() == Some("tauri.localhost")
+                  || url.domain() == Some("musespace.localhost")
                   || (cfg!(dev) && url.host_str() == Some("localhost"))
               });
           #[cfg(windows)]
@@ -4073,8 +4119,11 @@ pub fn run() {
                     .initialization_script("window.__maamForcePerfMode = true;")
                     .on_navigation(|url| {
                       url.as_str() == "about:blank"
+                        || url.as_str() == "about:srcdoc"
                         || url.scheme() == "tauri"
+                        || url.scheme() == "musespace"
                         || url.domain() == Some("tauri.localhost")
+                        || url.domain() == Some("musespace.localhost")
                         || (cfg!(dev) && url.host_str() == Some("localhost"))
                     });
                 if let Ok(new_wv) = win.add_child(
@@ -4338,6 +4387,7 @@ pub fn run() {
       switch_account,
       set_modal_active,
       focus_manager_webview,
+      open_muse_network_url,
       set_ui_zoom,
       set_desktop_drawer_open,
       set_desktop_left_pane_width,

@@ -183,6 +183,14 @@ pub struct ManagerSnapshot {
   pub cloud_account: crate::storage::CloudAccountSnapshot,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyPoolAccountAssignment {
+  pub member: AccountKey,
+  #[serde(default)]
+  pub node_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyPoolNodeTestResult {
@@ -1554,7 +1562,10 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
-  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+  ) -> (
+    crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply>,
+    Option<String>,
+  ) {
     let base_key = base_account_key(key);
     let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
@@ -1566,7 +1577,7 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = Box::pin(crate::protocol_muse::send_group_session_stream_reply(
+    let res = Box::pin(crate::protocol_muse::send_group_session_stream_reply_with_thread(
       &key.uuid,
       group_title,
       bound_thread_url,
@@ -2194,6 +2205,7 @@ impl SessionManager {
 
   pub fn set_ui_language(&self, english: bool) {
     self.ui_english.store(english, Ordering::Relaxed);
+    crate::welfare::set_ui_language(english);
   }
 
   fn notification_text<'a>(&self, chinese: &'a str, english: &'a str) -> &'a str {
@@ -2257,6 +2269,13 @@ impl SessionManager {
     let notif = app.notification();
     let mut perm = notif.permission_state().unwrap_or(PermissionState::Denied);
     if matches!(perm, PermissionState::Prompt | PermissionState::PromptWithRationale) {
+      #[cfg(not(desktop))]
+      {
+        static ANDROID_NOTIF_PERM_REQUESTED: AtomicBool = AtomicBool::new(false);
+        if ANDROID_NOTIF_PERM_REQUESTED.swap(true, Ordering::SeqCst) {
+          return;
+        }
+      }
       perm = notif.request_permission().unwrap_or(PermissionState::Denied);
     }
     if perm == PermissionState::Granted {
@@ -2330,7 +2349,32 @@ impl SessionManager {
     };
     let _ = app.emit("ai-reply-notify", &payload);
 
-    if show_popup {
+    #[cfg(not(desktop))]
+    let suppress_mobile_system_popup = if kind == "group" {
+      if is_same_chat {
+        true
+      } else {
+        static LAST_GROUP_NOTIF_MS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> =
+          std::sync::OnceLock::new();
+        let map = LAST_GROUP_NOTIF_MS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let key = group_id.clone().unwrap_or_default();
+        let now = now_ms();
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let last = guard.get(&key).copied().unwrap_or(0);
+        if now.saturating_sub(last) < 3_000 {
+          true
+        } else {
+          guard.insert(key, now);
+          false
+        }
+      }
+    } else {
+      false
+    };
+    #[cfg(desktop)]
+    let suppress_mobile_system_popup = false;
+
+    if show_popup && !suppress_mobile_system_popup {
       let notif_id = self.notification_seq.fetch_add(1, Ordering::SeqCst);
       if let Ok(mut map) = self.notification_targets.lock() {
         if map.len() > 100 {
@@ -2718,6 +2762,9 @@ impl SessionManager {
     let mut candidates: Vec<(String, String, Url)> =
       Vec::with_capacity(pool.proxies.len() + sb_nodes.len());
     for raw in &pool.proxies {
+      if crate::singbox_sidecar::parse_manual_singbox_node(raw).is_some() {
+        continue;
+      }
       let resolved = platform::resolve_proxy_url_template_with_session(
         raw,
         provider_id,
@@ -2732,7 +2779,18 @@ impl SessionManager {
     }
     for n in sb_nodes {
       #[cfg(mobile)]
-      if !pool.subscription_nodes.iter().any(|node| node.enabled && node.id == n.node_id) {
+      let is_active_sub = pool
+        .subscription_nodes
+        .iter()
+        .any(|node| node.enabled && node.id == n.node_id);
+      #[cfg(mobile)]
+      let is_active_manual = n.node_id.starts_with("manual:")
+        && pool
+          .proxies
+          .iter()
+          .any(|p| format!("manual:{p}") == n.node_id);
+      #[cfg(mobile)]
+      if !is_active_sub && !is_active_manual {
         continue;
       }
       #[cfg(mobile)]
@@ -2874,7 +2932,7 @@ impl SessionManager {
     if account.proxy_pool_id.is_none()
       && account.proxy_via_relay
       && !resolved_single.trim().is_empty()
-      && store.settings.relay_proxy.enabled
+      && (store.settings.relay_proxy.enabled || account.proxy_relay_url.is_some())
     {
       if let Some(chained) = crate::singbox_sidecar::get_chained_account_proxy(&account.uuid) {
         let local_url = crate::proxy_bridge::resolve_pool_http_proxy(
@@ -2887,16 +2945,24 @@ impl SessionManager {
         return Ok(Some(local_url));
       }
       #[cfg(any(desktop, mobile))]
-      if crate::singbox_sidecar::resolve_relay_outbound(
-        &store.settings.relay_proxy,
-        &store.proxy_pools,
-      )
-      .is_some()
+      if account.proxy_relay_url.is_some()
+        || crate::singbox_sidecar::resolve_relay_outbound(
+          &store.settings.relay_proxy,
+          &store.proxy_pools,
+        )
+        .is_some()
       {
         return Err("中转链式代理未就绪，已阻止绕过中转直连".to_string());
       }
     }
-    platform::parse_account_proxy(&resolved_single)
+    let parsed = platform::parse_account_proxy(&resolved_single)?;
+    if account.proxy_skip_system_proxy {
+      if let Some(ref upstream) = parsed {
+        let local_url = crate::proxy_bridge::resolve_local_http_proxy_direct(upstream)?;
+        return Ok(Some(local_url));
+      }
+    }
+    Ok(parsed)
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -2909,6 +2975,9 @@ impl SessionManager {
       let mut has_template = false;
       let mut parsed: Vec<Url> = Vec::new();
       for p in &pool.proxies {
+        if crate::singbox_sidecar::parse_manual_singbox_node(p).is_some() {
+          continue;
+        }
         if platform::proxy_url_has_account_template(p) {
           has_template = true;
         }
@@ -2963,6 +3032,12 @@ impl SessionManager {
       if trimmed.is_empty() || trimmed.starts_with('#') {
         continue;
       }
+      if crate::singbox_sidecar::parse_manual_singbox_node(trimmed).is_some() {
+        if seen.insert(trimmed.to_string()) {
+          out.push(trimmed.to_string());
+        }
+        continue;
+      }
       if let Some((prefix, range_part)) = trimmed.rsplit_once(':') {
         let range_clean = range_part.trim_end_matches('/');
         if let Some((start_s, end_s)) = range_clean.split_once('-') {
@@ -3005,13 +3080,14 @@ impl SessionManager {
   fn sync_chained_account_routes(store: &AccountsStoreFile) {
     for acc in &store.accounts {
       if acc.proxy_pool_id.is_none() && acc.proxy_via_relay {
-        let urls: Vec<Url> = if store.settings.relay_proxy.enabled {
-          crate::singbox_sidecar::get_chained_account_proxy(&acc.uuid)
-            .into_iter()
-            .collect()
-        } else {
-          Vec::new()
-        };
+        let urls: Vec<Url> =
+          if store.settings.relay_proxy.enabled || acc.proxy_relay_url.is_some() {
+            crate::singbox_sidecar::get_chained_account_proxy(&acc.uuid)
+              .into_iter()
+              .collect()
+          } else {
+            Vec::new()
+          };
         crate::proxy_bridge::update_account_pool_route_if_present(
           &acc.uuid,
           "__relay_chain__",
@@ -3046,7 +3122,6 @@ impl SessionManager {
     }
     #[cfg(mobile)]
     {
-      let _ = app;
       static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
       let _sync_guard = SYNC_LOCK.lock().await;
       let (pools, relay_proxy, accounts) = {
@@ -3057,7 +3132,7 @@ impl SessionManager {
           locked.store.accounts.clone(),
         )
       };
-      let result = crate::singbox_sidecar::sync_runtime(&pools, &relay_proxy, &accounts).await;
+      let result = crate::singbox_sidecar::sync_runtime(app, &pools, &relay_proxy, &accounts).await;
       let locked = self.inner.lock().await;
       for pool in &locked.store.proxy_pools {
         Self::sync_bound_pool_routes(&locked.store, &pool.id);
@@ -3556,6 +3631,12 @@ impl SessionManager {
       #[cfg(target_os = "macos")]
       platform::detach_macos_navigation_delegate(&wv);
       let _ = wv.close();
+    }
+    #[cfg(target_os = "macos")]
+    if !platform::macos_supports_persistent_data_stores() {
+      if let Ok(parsed_uuid) = Uuid::parse_str(&entry.account_key.uuid) {
+        platform::unregister_macos13_webview_store(parsed_uuid);
+      }
     }
   }
 
@@ -4517,8 +4598,34 @@ impl SessionManager {
         &cookie_header,
       )
       .await;
-      if let crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(_) = outcome {
-        self.apply_logged_out_state(app, key, 0).await;
+      match outcome {
+        crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(_) => {
+          self
+            .apply_logged_out_state_with_reason(app, key, 0, "gemini_keepalive_auth_failed")
+            .await;
+        }
+        crate::protocol_gemini::GeminiRotateOutcome::TransientError(err) => {
+          let mut locked = self.inner.lock().await;
+          locked.account_page_errors.insert(key, format!("proxy:{err}"));
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+        }
+        crate::protocol_gemini::GeminiRotateOutcome::Rotated(_)
+        | crate::protocol_gemini::GeminiRotateOutcome::Unchanged => {
+          let mut locked = self.inner.lock().await;
+          let should_clear = locked
+            .account_page_errors
+            .get(&key)
+            .is_some_and(|e| e.starts_with("proxy:"));
+          if should_clear {
+            locked.account_page_errors.remove(&key);
+            let snap = Self::snapshot_from_locked(&locked);
+            drop(locked);
+            self.emit_snapshot(app, &snap);
+          }
+        }
+        crate::protocol_gemini::GeminiRotateOutcome::RateLimited => {}
       }
     }
   }
@@ -4551,29 +4658,12 @@ impl SessionManager {
     let Some(official_url) = crate::self_hosted_sync::official_server_url() else {
       return;
     };
-    let (token_opt, is_pro, locale) = {
-      let locked = self.inner.lock().await;
-      let acct = &locked.store.cloud_account;
-      let is_official = acct.is_logged_in()
-        && crate::self_hosted_sync::same_server_origin(&official_url, &acct.server_url);
-      let tok = is_official.then(|| acct.access_token.clone());
-      let pro = is_official
-        && acct.plan.eq_ignore_ascii_case("pro")
-        && (acct.plan_expires_at_ms == 0 || acct.plan_expires_at_ms > now_ms());
-      let loc = if self.ui_english.load(Ordering::Relaxed) {
-        "en"
-      } else {
-        "zh-CN"
-      };
-      (tok, pro, loc)
+    let locale = if self.ui_english.load(Ordering::Relaxed) {
+      "en"
+    } else {
+      "zh-CN"
     };
-    let _ = crate::observability::flush_telemetry_once(
-      &official_url,
-      token_opt.as_deref(),
-      is_pro,
-      locale,
-    )
-    .await;
+    let _ = crate::observability::flush_telemetry_once(&official_url, locale).await;
   }
 
   async fn build_diagnostic_meta_and_auth(
@@ -4735,4 +4825,5 @@ struct DesktopProbeResult {
   quota_pct: Option<u8>,
   quota_detail: Option<QuotaDetail>,
   pending_hotkey: Option<u8>,
+  video_limit_hit: bool,
 }

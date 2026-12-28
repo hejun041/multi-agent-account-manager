@@ -22,9 +22,9 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
  m=json.loads(Path('latest.json').read_bytes())
  check(m['notes'].endswith(commit),'Release does not match commit '+commit)
  a=m['platforms']['macos']
- name='diehao-intel.app.tar.gz'
+ name='diehao-community-intel.app.tar.gz'
  check(a['filename']==name and a['url'].startswith(base+'/download/'),'Unexpected asset')
- check(re.fullmatch(r'\d+\.\d+\.\d+',m['version']),'Unexpected version')
+ check(re.fullmatch(r'\d+\.\d+\.\d+\+fork\.\d+',m['version']),'Unexpected version')
  fetch('SHA256SUMS')
  files=['latest.json',name,'retry-intel.tar.gz']
  sums={line.split()[1]:line.split()[0] for line in Path('SHA256SUMS').read_text().splitlines()}
@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
  app=Path('叠号.app')
  exe=app/'Contents/MacOS/multi-agent-account-manager'
  info=plistlib.loads((app/'Contents/Info.plist').read_bytes())
- check(info['CFBundleIdentifier']=='com.ldjx.accountmanager' and info['CFBundleShortVersionString']==m['version'],'unexpected bundle metadata')
+ check(info['CFBundleIdentifier']=='com.ldjx.accountmanager' and info['CFBundleShortVersionString']==m['version'].split('+')[0],'unexpected bundle metadata')
  subprocess.run(['codesign','--verify','--deep','--strict','--verbose=2',app],check=True)
  for x in [exe,app/'Contents/MacOS/sing-box','diehao-retry']:
   subprocess.run(['lipo',x,'-verify_arch','x86_64'],check=True)

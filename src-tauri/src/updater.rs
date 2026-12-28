@@ -286,7 +286,13 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
       return lv > cv;
     }
   }
-  c.is_prerelease && !l.is_prerelease
+  if c.is_prerelease != l.is_prerelease {
+    return c.is_prerelease;
+  }
+  // Only compare the fork build number within the same upstream release.
+  let build = |v: &str| clean_version(v).split_once("+fork.")
+    .and_then(|(_, n)| n.parse::<u64>().ok()).unwrap_or(0);
+  build(latest) > build(current)
 }
 
 fn is_allowed_github_host(host: &str) -> bool {
@@ -626,7 +632,10 @@ fn manifest_to_update_result(
 pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, String> {
   let edition = current_edition();
   let want_community = edition == "community";
-  let current_version = app.package_info().version.to_string();
+  let mut current_version = app.package_info().version.to_string();
+  if let Some(build) = option_env!("DIEHAO_FORK_BUILD") {
+    current_version.push_str(&format!("+fork.{build}"));
+  }
   let platform_key = crate::platform::current_platform_name();
   let user_agent = format!("multi-agent-account-manager/{current_version}");
 
@@ -2078,6 +2087,15 @@ pub async fn fetch_special_thanks(force: bool) -> Result<SpecialThanksInfo, Stri
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn fork_update_order() {
+    assert!(is_newer_version("0.9.16", "0.9.16+fork.1"));
+    assert!(is_newer_version("0.9.16+fork.9", "0.9.16+fork.10-community"));
+    assert!(!is_newer_version("0.9.16+fork.10", "0.9.16+fork.10"));
+    assert!(!is_newer_version("0.9.16+fork.10", "0.9.16+fork.9"));
+    assert!(is_newer_version("0.9.16+fork.10", "0.9.17+fork.1"));
+  }
 
   #[test]
   fn parse_special_thanks_and_qq_avatar_fallback() {

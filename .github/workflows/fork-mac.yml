@@ -1,4 +1,4 @@
-name: Fork macOS
+name: Fork macOS + Android
 on:
   push:
     branches: [main]
@@ -8,8 +8,12 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: fork-mac
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  group: fork-release
+  cancel-in-progress: false
+
+env:
+  DIEHAO_EDITION: community
+  DIEHAO_FORK_BUILD: ${{ github.run_number }}
 
 jobs:
   sync:
@@ -24,6 +28,9 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
       - id: sync
         shell: bash
         env:
@@ -32,21 +39,23 @@ jobs:
           set -euo pipefail
           upstream=ldjx7/multi-agent-account-manager
           tag=$(gh api "repos/$upstream/releases/latest" --jq .tag_name)
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          git fetch --no-tags "https://github.com/$upstream.git" "refs/tags/$tag"
-          tip=$(git rev-parse 'FETCH_HEAD^{commit}')
-          if ! git merge-base --is-ancestor "$tip" HEAD; then
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git merge --no-ff "$tip" -m "Merge upstream release $tag"
-            git push origin HEAD:main
-          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python3 scripts/sync-fork.py "$tag"
           sha=$(git rev-parse HEAD)
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
             last=$(gh release view --json body --jq .body 2>/dev/null | awk '{print $NF}' || true)
             [[ "$last" != "$sha" ]] || exit 0
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - if: steps.sync.outputs.sha != ''
+        run: |
+          npm ci --ignore-scripts
+          node scripts/check-fork.mjs
+          node scripts/check-trace.mjs
+          npm run build
+      - if: steps.sync.outputs.sha != ''
+        run: git push origin HEAD:main
 
   build:
     needs: sync
@@ -94,7 +103,7 @@ jobs:
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
           lipo "$app/Contents/MacOS/multi-agent-account-manager" -verify_arch x86_64
-          COPYFILE_DISABLE=1 tar -czf out/diehao-intel.app.tar.gz -C "$dir" 叠号.app
+          COPYFILE_DISABLE=1 tar -czf out/diehao-community-intel.app.tar.gz -C "$dir" 叠号.app
           COPYFILE_DISABLE=1 tar -czf out/retry-intel.tar.gz -C out diehao-retry
           rm out/diehao-retry
           node -p "require('./package.json').version" > out/version
@@ -103,16 +112,157 @@ jobs:
           name: intel
           path: out/
           retention-days: 5
+  android:
+    needs: sync
+    if: needs.sync.outputs.sha != ''
+    name: Android (Community)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      NDK_VERSION: 28.2.13676358
+      BUILD_TOOLS: 36.0.0
+      SINGBOX_ANDROID_ABIS: arm64-v8a
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_STRIP: "true"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: src-tauri/mobile-sing-box/go.sum
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - run: npm ci
+      - run: npm run tauri -- android init --ci --skip-targets-install
+      - name: Pin Android compileSdk/targetSdk to 36
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          txt = p.read_text(encoding="utf-8")
+          assert txt.count("defaultConfig {") == 1
+          txt = txt.replace("defaultConfig {", 'defaultConfig {\n        applicationIdSuffix = ".fork"')
+          txt, changes = re.subn(r"(?m)^([ \t]*)versionCode\s*=.*$", r'\1versionCode = 100000 + System.getenv("DIEHAO_FORK_BUILD").toInt()', txt)
+          assert changes == 1, "Unexpected Gradle versionCode"
+          txt = re.sub(r"\bcompileSdk\s*=\s*\d+", "compileSdk = 36", txt)
+          txt = re.sub(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", txt)
+          if "optimization {" not in txt and "isMinifyEnabled = true" not in txt:
+              txt = txt.replace(
+                  'getByName("release") {',
+                  'getByName("release") {\n            isMinifyEnabled = true\n            isShrinkResources = true',
+                  1,
+              )
+          if "useLegacyPackaging" in txt:
+              txt = re.sub(r"useLegacyPackaging\s*=\s*true", "useLegacyPackaging = false", txt)
+          else:
+              txt = txt.replace(
+                  "    compileOptions {",
+                  "    packaging {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }\n    compileOptions {",
+                  1,
+              )
+          p.write_text(txt, encoding="utf-8")
+          PY
+      - name: Patch AndroidManifest soft input mode
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          txt = p.read_text(encoding="utf-8")
+          if "android:windowSoftInputMode" not in txt:
+              txt = re.sub(
+                  r'(<activity\b[^>]*android:name="\.MainActivity")',
+                  r'\1\n            android:windowSoftInputMode="adjustResize"',
+                  txt,
+                  count=1,
+              )
+          if "android:largeHeap" not in txt:
+              txt = re.sub(
+                  r'(<application\b)',
+                  r'\1 android:largeHeap="true"',
+                  txt,
+                  count=1,
+              )
+          p.write_text(txt, encoding="utf-8")
+          PY
+      - name: Build fork APK
+        run: |
+          npm run tauri -- android build --apk --target aarch64 --ci
+          mapfile -t files < <(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk')
+          test "${#files[@]}" = 1
+          cp "${files[0]}" "$RUNNER_TEMP/unsigned.apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-unsigned
+          path: ${{ runner.temp }}/unsigned.apk
+          retention-days: 5
+
+  sign:
+    needs: android
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: android-unsigned
+      - name: Sign with the persistent fork key
+        env:
+          KEYSTORE: ${{ secrets.FORK_ANDROID_KEYSTORE }}
+          STOREPASS: ${{ secrets.FORK_ANDROID_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${KEYSTORE:?Missing FORK_ANDROID_KEYSTORE}" "${STOREPASS:?Missing FORK_ANDROID_PASSWORD}"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          [[ -x "$tools/apksigner" ]] || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0"
+          store="$RUNNER_TEMP/release.p12"
+          trap 'rm -f "$store"' EXIT
+          printf %s "$KEYSTORE" | base64 --decode > "$store"
+          apk=diehao-community-android-arm64-release.apk
+          "$tools/zipalign" -P 16 -f 4 unsigned.apk aligned.apk
+          "$tools/apksigner" sign --ks "$store" --ks-key-alias diehao --ks-pass env:STOREPASS --key-pass env:STOREPASS --out "$apk" aligned.apk
+          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          "$tools/aapt" dump badging "$apk" > info.txt
+          grep -F "package: name='com.ldjx.accountmanager.fork' versionCode='$((100000 + DIEHAO_FORK_BUILD))'" info.txt
+          grep -F "native-code: 'arm64-v8a'" info.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-signed
+          path: diehao-community-android-arm64-release.apk
+          retention-days: 5
+
   release:
     runs-on: ubuntu-latest
-    needs: [sync, build]
+    needs: [sync, build, sign]
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v7
         with:
           name: intel
-      - name: Publish checksummed Mac update
+      - uses: actions/download-artifact@v7
+        with:
+          name: android-signed
+      - name: Publish both clients from the same commit
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -121,13 +271,20 @@ jobs:
           set -euo pipefail
           ver=$(cat version)
           [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          tag="mac-$ver-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$SHA"
+          tag="$ver+fork.$DIEHAO_FORK_BUILD-community"
           page="https://github.com/$GH_REPO/releases"
-          file=diehao-intel.app.tar.gz
-          note="Intel Mac 社区版 · 本机执行记录与目的摘要 · 无官方闭源扩展 · $SHA"
-          jq -n --arg version "$ver" --arg notes "$note" --arg page "$page/tag/$tag" \
-            --arg url "$page/download/$tag/$file" --arg file "$file" \
-            --arg hash "$(sha256sum "$file" | cut -d' ' -f1)" --argjson size "$(stat -c%s "$file")" \
-            '{version:$version,notes:$notes,pub_date:(now|todate),release_page_url:$page,platforms:{macos:{url:$url,filename:$file,sha256:$hash,size:$size}}}' > latest.json
-          sha256sum *.tar.gz latest.json > SHA256SUMS
-          gh release create "$tag" --target "$SHA" --title "叠号 $ver · Intel Mac #$GITHUB_RUN_NUMBER" --notes "$note" --latest "$file" retry-intel.tar.gz latest.json SHA256SUMS
+          mac=diehao-community-intel.app.tar.gz
+          apk=diehao-community-android-arm64-release.apk
+          note="Intel Mac / Android arm64 · 社区版 · 隐藏福利与赞助 · $SHA"
+          jq -n --arg version "$ver+fork.$DIEHAO_FORK_BUILD" --arg notes "$note" --arg page "$page/tag/$tag" \
+            --arg base "$page/download/$tag/" --arg mac "$mac" --arg apk "$apk" \
+            --arg mh "$(sha256sum "$mac" | cut -d' ' -f1)" --argjson ms "$(stat -c%s "$mac")" \
+            --arg ah "$(sha256sum "$apk" | cut -d' ' -f1)" --argjson az "$(stat -c%s "$apk")" \
+            '{version:$version,edition:"community",notes:$notes,pub_date:(now|todate),release_page_url:$page,
+              platforms:{macos:{url:($base+$mac),filename:$mac,sha256:$mh,size:$ms},
+                         android:{url:($base+$apk),filename:$apk,sha256:$ah,size:$az}}}' > latest-community.json
+          cp latest-community.json latest.json
+          sha256sum "$mac" "$apk" retry-intel.tar.gz latest*.json > SHA256SUMS
+          gh release create "$tag" --target "$SHA" --title "叠号 $ver · Mac + Android #$GITHUB_RUN_NUMBER" --notes "$note" --draft "$mac" "$apk" retry-intel.tar.gz latest-community.json latest.json SHA256SUMS
+          gh release edit "$tag" --draft=false --latest

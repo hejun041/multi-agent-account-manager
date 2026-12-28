@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
  exe=app/'Contents/MacOS/multi-agent-account-manager'
  info=plistlib.loads((app/'Contents/Info.plist').read_bytes())
  check(info['CFBundleIdentifier']=='com.ldjx.accountmanager' and info['CFBundleShortVersionString']==m['version'].split('+')[0],'unexpected bundle metadata')
- subprocess.run(['codesign','--verify','--deep','--strict','--verbose=2',app],check=True)
+ subprocess.run(['codesign','--verify','--deep','--strict','--verbose=2','-R=identifier "com.ldjx.accountmanager" and certificate leaf = H"957B2ABE2E7AA19369399A0E76A3FCC6EFF87ED6"',app],check=True)
  for x in [exe,app/'Contents/MacOS/sing-box','diehao-retry']:
   subprocess.run(['lipo',x,'-verify_arch','x86_64'],check=True)
  dst=out/('叠号社区版-'+m['version']+'-Intel-'+commit[:7])

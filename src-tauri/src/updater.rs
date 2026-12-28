@@ -1161,6 +1161,17 @@ async fn install_macos_update(
     }
 
     let app_bundle = found_app.ok_or_else(|| "更新包中未找到 .app 应用目录".to_string())?;
+    if option_env!("DIEHAO_FORK_BUILD").is_some() {
+      // Reject a different signing identity before replacing the installed app.
+      let verified = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict", r#"-R=identifier "com.ldjx.accountmanager" and certificate leaf = H"957B2ABE2E7AA19369399A0E76A3FCC6EFF87ED6""#])
+        .arg(&app_bundle)
+        .status()
+        .map_err(|e| format!("无法验证叠号签名: {e}"))?;
+      if !verified.success() {
+        return Err("更新包未通过叠号社区版签名校验，已保留当前版本".to_string());
+      }
+    }
     let _ = std::process::Command::new("/usr/bin/xattr")
       .args(["-dr", "com.apple.quarantine"])
       .arg(&app_bundle)

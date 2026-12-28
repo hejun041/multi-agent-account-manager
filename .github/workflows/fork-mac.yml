@@ -95,23 +95,96 @@ jobs:
           go build -trimpath -o ../../out/diehao-retry .
       - name: Build Intel Mac community app
         run: npm run tauri -- build --target x86_64-apple-darwin --bundles app --config src-tauri/tauri.desktop.conf.json --ci
-      - name: Sign locally and verify
+      - name: Package the Intel build for isolated signing
         run: |
           set -euo pipefail
           dir=src-tauri/target/x86_64-apple-darwin/release/bundle/macos
-          app="$dir/叠号.app"
-          codesign --force --deep --sign - "$app"
-          codesign --verify --deep --strict "$app"
-          lipo "$app/Contents/MacOS/multi-agent-account-manager" -verify_arch x86_64
-          COPYFILE_DISABLE=1 tar -czf out/diehao-community-intel.app.tar.gz -C "$dir" 叠号.app
+          COPYFILE_DISABLE=1 tar -czf out/unsigned.tar.gz -C "$dir" 叠号.app
           COPYFILE_DISABLE=1 tar -czf out/retry-intel.tar.gz -C out diehao-retry
           rm out/diehao-retry
           node -p "require('./package.json').version" > out/version
       - uses: actions/upload-artifact@v7
         with:
-          name: intel
+          name: intel-build
           path: out/
           retention-days: 5
+  sign_mac:
+    needs: build
+    runs-on: macos-15
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: intel-build
+      - name: Check the unsigned input without executing it
+        run: |
+          set -euo pipefail
+          mkdir stage
+          tar -xzf unsigned.tar.gz -C stage
+          app=stage/叠号.app
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = com.ldjx.accountmanager
+          test -z "$(find stage -type l -print -quit)"
+          lipo "$app/Contents/MacOS/multi-agent-account-manager" -verify_arch x86_64
+          lipo "$app/Contents/MacOS/sing-box" -verify_arch x86_64
+      - name: Sign with the persistent fork identity on a fresh runner
+        env:
+          SIGN_P12: ${{ secrets.FORK_MAC_P12 }}
+          SIGN_PASSWORD: ${{ secrets.FORK_MAC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${SIGN_P12:?missing FORK_MAC_P12}" "${SIGN_PASSWORD:?missing FORK_MAC_PASSWORD}"
+          identity=957B2ABE2E7AA19369399A0E76A3FCC6EFF87ED6
+          fingerprint=BCBAD2EEB80AB805084AD13A64D28B820422D16E88A5BCE9BBBB1F3288E63325
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          cert="$RUNNER_TEMP/signing.pem"
+          key="$RUNNER_TEMP/signing.p12"
+          pass=$(openssl rand -hex 32)
+          cleanup() {
+            rm -f "$key"
+            sudo security remove-trusted-cert -d "$cert" >/dev/null 2>&1 || true
+            security delete-keychain "$kc" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          printf %s "$SIGN_P12" | base64 -D > "$key"
+          unset SIGN_P12
+          security create-keychain -p "$pass" "$kc"
+          security unlock-keychain -p "$pass" "$kc"
+          security import "$key" -k "$kc" -P "$SIGN_PASSWORD" -T /usr/bin/codesign
+          unset SIGN_PASSWORD
+          rm "$key"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$kc" >/dev/null
+          security find-certificate -p -c 'Diehao Community macOS hejun041' "$kc" > "$cert"
+          test "$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')" = "$fingerprint"
+          # Only this disposable signing runner trusts the leaf for code signing.
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$cert"
+          security find-identity -v -p codesigning "$kc" | grep -F "$identity"
+          app=stage/叠号.app
+          req="identifier \"com.ldjx.accountmanager\" and certificate leaf = H\"$identity\""
+          sign=(codesign --force --timestamp=none --keychain "$kc" --sign "$identity")
+          "${sign[@]}" "$app/Contents/MacOS/sing-box"
+          "${sign[@]}" -r="designated => $req" "$app"
+          codesign --verify --deep --strict -R="$req" "$app"
+          # A different bundle version must satisfy the original designated requirement.
+          ditto "$app" probe.app
+          /usr/libexec/PlistBuddy -c 'Set CFBundleShortVersionString 0.0.0' probe.app/Contents/Info.plist
+          "${sign[@]}" -r="designated => $req" probe.app
+          for target in "$app" probe.app; do
+            dr=$(codesign -dr - "$target" 2>&1 | sed -n 's/^.*designated => //p')
+            test -n "$dr"
+            codesign --verify --deep --strict -R="$dr" "$app"
+            codesign --verify --deep --strict -R="$dr" probe.app
+          done
+      - run: COPYFILE_DISABLE=1 tar -czf diehao-community-intel.app.tar.gz -C stage 叠号.app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: intel
+          path: |
+            diehao-community-intel.app.tar.gz
+            version
+            retry-intel.tar.gz
+          retention-days: 5
+
   android:
     needs: sync
     if: needs.sync.outputs.sha != ''
@@ -252,7 +325,7 @@ jobs:
 
   release:
     runs-on: ubuntu-latest
-    needs: [sync, build, sign]
+    needs: [sync, sign_mac, sign]
     permissions:
       contents: write
     steps:

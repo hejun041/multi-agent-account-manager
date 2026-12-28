@@ -110,72 +110,53 @@ jobs:
           retention-days: 5
   sign_mac:
     needs: build
-    runs-on: macos-15-intel
+    runs-on: ubuntu-24.04
     permissions: {}
     steps:
       - uses: actions/download-artifact@v7
         with:
           name: intel-build
-      - name: Check the unsigned input without executing it
+      - name: Prepare the pinned signing tool and verify bundle metadata
         run: |
           set -euo pipefail
+          curl -fsSL --retry 3 -o signer.tar.gz https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
+          echo 'dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002  signer.tar.gz' | sha256sum -c -
+          tar xzf signer.tar.gz --strip-components=1
           mkdir stage
-          tar -xzf unsigned.tar.gz -C stage
-          app=stage/叠号.app
-          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = com.ldjx.accountmanager
+          tar xzf unsigned.tar.gz -C stage
           test -z "$(find stage -type l -print -quit)"
-          lipo "$app/Contents/MacOS/multi-agent-account-manager" -verify_arch x86_64
-          lipo "$app/Contents/MacOS/sing-box" -verify_arch x86_64
-      - name: Sign with the persistent fork identity on a fresh runner
+          python3 - <<'PY'
+          import pathlib, plistlib
+          bundle = pathlib.Path("stage/叠号.app/Contents/Info.plist")
+          meta = plistlib.loads(bundle.read_bytes())
+          assert meta["CFBundleIdentifier"] == "com.ldjx.accountmanager"
+          assert meta["CFBundleShortVersionString"] == pathlib.Path("version").read_text().strip()
+          PY
+          # Compiled on macOS with csreq -r='<requirement>' -b app.req
+          # identifier "com.ldjx.accountmanager" and certificate leaf = H"957B2ABE2E7AA19369399A0E76A3FCC6EFF87ED6"
+          printf '%s' '+t4MAAAAAFAAAAABAAAABgAAAAIAAAAXY29tLmxkanguYWNjb3VudG1hbmFnZXIAAAAABAAAAAAAAAAUlXsqvi56oZNpOZoOdqP8xu/4ftY=' | base64 -d > app.req
+      - name: Sign the app with the dedicated certificate
         env:
           SIGN_P12: ${{ secrets.FORK_MAC_P12 }}
           SIGN_PASSWORD: ${{ secrets.FORK_MAC_PASSWORD }}
         run: |
           set -euo pipefail
           umask 077
-          : "${SIGN_P12:?missing FORK_MAC_P12}" "${SIGN_PASSWORD:?missing FORK_MAC_PASSWORD}"
-          identity=957B2ABE2E7AA19369399A0E76A3FCC6EFF87ED6
-          fingerprint=BCBAD2EEB80AB805084AD13A64D28B820422D16E88A5BCE9BBBB1F3288E63325
-          kc="$RUNNER_TEMP/signing.keychain-db"
-          cert="$RUNNER_TEMP/signing.pem"
-          key="$RUNNER_TEMP/signing.p12"
-          pass=$(openssl rand -hex 32)
-          cleanup() {
-            rm -f "$key"
-            sudo security remove-trusted-cert -d "$cert" >/dev/null 2>&1 || true
-            security delete-keychain "$kc" >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-          printf %s "$SIGN_P12" | base64 -D > "$key"
-          unset SIGN_P12
-          security create-keychain -p "$pass" "$kc"
-          security unlock-keychain -p "$pass" "$kc"
-          security import "$key" -k "$kc" -P "$SIGN_PASSWORD" -T /usr/bin/codesign
-          unset SIGN_PASSWORD
-          rm "$key"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$kc" >/dev/null
-          security find-certificate -p -c 'Diehao Community macOS hejun041' "$kc" > "$cert"
-          test "$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')" = "$fingerprint"
-          # Only this disposable signing runner trusts the leaf for code signing.
-          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$cert"
-          security find-identity -v -p codesigning "$kc" | grep -F "$identity"
-          app=stage/叠号.app
-          req="identifier \"com.ldjx.accountmanager\" and certificate leaf = H\"$identity\""
-          sign=(codesign --force --timestamp=none --keychain "$kc" --sign "$identity")
-          "${sign[@]}" "$app/Contents/MacOS/sing-box"
-          "${sign[@]}" -r="designated => $req" "$app"
-          codesign --verify --deep --strict -R="$req" "$app"
-          # A different bundle version must satisfy the original designated requirement.
-          ditto "$app" probe.app
-          /usr/libexec/PlistBuddy -c 'Set CFBundleShortVersionString 0.0.0' probe.app/Contents/Info.plist
-          "${sign[@]}" -r="designated => $req" probe.app
-          for target in "$app" probe.app; do
-            dr=$(codesign -dr - "$target" 2>&1 | sed -n 's/^.*designated => //p')
-            test -n "$dr"
-            codesign --verify --deep --strict -R="$dr" "$app"
-            codesign --verify --deep --strict -R="$dr" probe.app
-          done
-      - run: COPYFILE_DISABLE=1 tar -czf diehao-community-intel.app.tar.gz -C stage 叠号.app
+          dir=$(mktemp -d)
+          trap 'rm -f "$dir/release.p12" "$dir/password"; rmdir "$dir"' EXIT
+          printf '%s' "$SIGN_P12" | base64 -d > "$dir/release.p12"
+          printf '%s' "$SIGN_PASSWORD" > "$dir/password"
+          unset SIGN_P12 SIGN_PASSWORD
+          fingerprint=$(openssl pkcs12 -in "$dir/release.p12" -passin file:"$dir/password" -clcerts -nokeys |
+            openssl x509 -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')
+          test "$fingerprint" = BCBAD2EEB80AB805084AD13A64D28B820422D16E88A5BCE9BBBB1F3288E63325
+          ./rcodesign sign --timestamp-url none --p12-file "$dir/release.p12" --p12-password-file "$dir/password" --code-requirements-file app.req stage/叠号.app
+      - name: Check signed executables and package
+        run: |
+          set -euo pipefail
+          ./rcodesign verify stage/叠号.app/Contents/MacOS/multi-agent-account-manager
+          ./rcodesign verify stage/叠号.app/Contents/MacOS/sing-box
+          tar -czf diehao-community-intel.app.tar.gz -C stage 叠号.app
       - uses: actions/upload-artifact@v7
         with:
           name: intel

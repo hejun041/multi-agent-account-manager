@@ -111,6 +111,8 @@ pub struct WebDavConfig {
   #[serde(default)]
   pub last_remote_exported_at_ms: u64,
   #[serde(default)]
+  pub last_remote_revision: u64,
+  #[serde(default)]
   pub last_sync_status: String,
 }
 
@@ -161,6 +163,7 @@ impl Default for WebDavConfig {
       sync_passphrase: String::new(),
       last_sync_at_ms: 0,
       last_remote_exported_at_ms: 0,
+      last_remote_revision: 0,
       last_sync_status: String::new(),
     }
   }
@@ -2838,6 +2841,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .and_then(|v| v.as_u64())
       {
         settings.webdav.last_remote_exported_at_ms = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("lastRemoteRevision")
+        .or_else(|| webdav_obj.get("last_remote_revision"))
+        .and_then(|v| v.as_u64())
+      {
+        settings.webdav.last_remote_revision = v;
       }
       if let Some(v) = webdav_obj
         .get("lastSyncStatus")

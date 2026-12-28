@@ -580,20 +580,12 @@ function resolveAccountPoolSummary(
 }
 
 function resolveProxyPoolTestProviderId(
-  selected: AccountKey[],
-  fallback: ProviderId,
-  isSubTab: boolean,
-  providers: ProviderInfo[]
-): ProviderId {
-  if (selected.length > 0) {
-    const overseas = selected.find((a) => a.providerId !== "xiaodou");
-    return overseas ? overseas.providerId : selected[0].providerId;
-  }
-  if (isSubTab && fallback === "xiaodou") {
-    const overseasProvider = providers.find((p) => p.id !== "xiaodou");
-    return overseasProvider ? overseasProvider.id : fallback;
-  }
-  return fallback;
+  _selected: AccountKey[],
+  _fallback: ProviderId,
+  _isSubTab: boolean,
+  _providers: ProviderInfo[]
+): string {
+  return "generic";
 }
 
 async function refreshProxyHealth(providerId: ProviderId): Promise<void> {

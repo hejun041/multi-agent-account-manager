@@ -1229,6 +1229,12 @@ impl SessionManager {
       locked.store.accounts[index] = previous;
       return Err(err);
     }
+    if locked.store.accounts[index].proxy_pool_id.is_some() {
+      crate::proxy_bridge::set_account_pool_skip_system_proxy(
+        &locked.store.accounts[index].uuid,
+        locked.store.accounts[index].proxy_skip_system_proxy,
+      );
+    }
 
     #[cfg(desktop)]
     if proxy_changed || timezone_changed {
@@ -1827,10 +1833,18 @@ impl SessionManager {
     if !has_nonempty_manual && !has_active_sub {
       return Err("请至少输入一条有效代理地址或勾选至少 1 个订阅节点".to_string());
     }
-    let effective_ipv6 = if let Some(v) = enable_ipv6 {
-      v
-    } else {
-      self.inner.lock().await.store.settings.relay_proxy.enable_ipv6
+    let (effective_ipv6, relay_spec) = {
+      let locked = self.inner.lock().await;
+      let ipv6 = enable_ipv6.unwrap_or(locked.store.settings.relay_proxy.enable_ipv6);
+      let relay = if locked.store.settings.relay_proxy.enabled {
+        crate::singbox_sidecar::resolve_relay_outbound(
+          &locked.store.settings.relay_proxy,
+          &locked.store.proxy_pools,
+        )
+      } else {
+        None
+      };
+      (ipv6, relay)
     };
     let proxies = if has_nonempty_manual {
       Self::expand_proxy_pool_entries(raw_proxies)?
@@ -1845,12 +1859,6 @@ impl SessionManager {
       } else {
         direct_proxies.push(p);
       }
-    }
-    #[cfg(mobile)]
-    {
-      let mut all_nodes = sub_nodes.clone();
-      all_nodes.extend(singbox_manual_nodes.clone());
-      crate::singbox_sidecar::validate_subscription_nodes(&all_nodes, effective_ipv6).await?;
     }
     let trimmed_provider = raw_provider.trim();
     let (pid_str, target_url): (String, Option<String>) =
@@ -1883,55 +1891,103 @@ impl SessionManager {
       }),
     );
 
-    let sem = Arc::new(tokio::sync::Semaphore::new(12));
-    let mut tasks = Vec::with_capacity(direct_proxies.len());
-    for proxy in direct_proxies {
-      let resolved = platform::resolve_proxy_url_template(&proxy, &pid_str, "probe000", Some("probe"));
-      let permit_sem = Arc::clone(&sem);
-      let target_owned = target_url.clone();
-      let app_item = app.clone();
-      let progress_item = progress_ctx.clone();
-      tasks.push(tokio::spawn(async move {
-        let _permit = permit_sem.acquire_owned().await;
-        let item = match platform::test_proxy_node_for_target(&resolved, target_owned.as_deref()).await {
-          Ok(res) => ProxyPoolNodeTestResult {
+    let mut results: Vec<ProxyPoolNodeTestResult> = Vec::with_capacity(direct_proxies.len());
+    let chained_outcome = if !direct_proxies.is_empty() {
+      if let Some(ref rs) = relay_spec {
+        let pairs: Vec<(String, String)> = direct_proxies
+          .iter()
+          .map(|proxy| {
+            let resolved =
+              platform::resolve_proxy_url_template(proxy, &pid_str, "probe000", Some("probe"));
+            (proxy.clone(), resolved)
+          })
+          .collect();
+        Some(
+          crate::singbox_sidecar::test_chained_proxies_temp_with_progress(
+            app,
+            rs,
+            &pairs,
+            effective_ipv6,
+            target_url.as_deref(),
+            Some(&progress_ctx),
+          )
+          .await?,
+        )
+      } else {
+        None
+      }
+    } else {
+      Some(Vec::new())
+    };
+    if let Some(chained_items) = chained_outcome {
+      for (proxy, outcome) in chained_items {
+        match outcome {
+          Ok((ms, msg)) => results.push(ProxyPoolNodeTestResult {
             node_id: None,
             proxy,
-            ok: res.ok,
-            latency_ms: res.latency_ms,
-            message: res.message,
-          },
-          Err(err) => ProxyPoolNodeTestResult {
+            ok: true,
+            latency_ms: ms,
+            message: msg,
+          }),
+          Err(err) => results.push(ProxyPoolNodeTestResult {
             node_id: None,
             proxy,
             ok: false,
             latency_ms: 0,
             message: err,
-          },
-        };
-        let done = progress_item.completed.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = app_item.emit_to(
-          "manager",
-          "proxy-pool-test-progress",
-          serde_json::json!({
-            "runId": progress_item.run_id,
-            "phase": "item",
-            "total": progress_item.total,
-            "completed": done.min(progress_item.total),
-            "nodeId": serde_json::Value::Null,
-            "proxy": item.proxy,
-            "ok": item.ok,
-            "latencyMs": item.latency_ms,
-            "message": item.message,
           }),
-        );
-        item
-      }));
-    }
-    let mut results = Vec::with_capacity(tasks.len());
-    for task in tasks {
-      if let Ok(item) = task.await {
-        results.push(item);
+        }
+      }
+    } else {
+      let sem = Arc::new(tokio::sync::Semaphore::new(12));
+      let mut tasks = Vec::with_capacity(direct_proxies.len());
+      for proxy in direct_proxies {
+        let resolved = platform::resolve_proxy_url_template(&proxy, &pid_str, "probe000", Some("probe"));
+        let permit_sem = Arc::clone(&sem);
+        let target_owned = target_url.clone();
+        let app_item = app.clone();
+        let progress_item = progress_ctx.clone();
+        tasks.push(tokio::spawn(async move {
+          let _permit = permit_sem.acquire_owned().await;
+          let item = match platform::test_proxy_node_for_target(&resolved, target_owned.as_deref()).await {
+            Ok(res) => ProxyPoolNodeTestResult {
+              node_id: None,
+              proxy,
+              ok: res.ok,
+              latency_ms: res.latency_ms,
+              message: res.message,
+            },
+            Err(err) => ProxyPoolNodeTestResult {
+              node_id: None,
+              proxy,
+              ok: false,
+              latency_ms: 0,
+              message: err,
+            },
+          };
+          let done = progress_item.completed.fetch_add(1, Ordering::SeqCst) + 1;
+          let _ = app_item.emit_to(
+            "manager",
+            "proxy-pool-test-progress",
+            serde_json::json!({
+              "runId": progress_item.run_id,
+              "phase": "item",
+              "total": progress_item.total,
+              "completed": done.min(progress_item.total),
+              "nodeId": serde_json::Value::Null,
+              "proxy": item.proxy,
+              "ok": item.ok,
+              "latencyMs": item.latency_ms,
+              "message": item.message,
+            }),
+          );
+          item
+        }));
+      }
+      for task in tasks {
+        if let Ok(item) = task.await {
+          results.push(item);
+        }
       }
     }
 

@@ -1826,7 +1826,7 @@ fn build_dns_block_with_mode(
     return json!({
       "servers": [
         {
-          "type": "udp",
+          "type": "https",
           "tag": "direct_dns",
           "server": "223.5.5.5",
           "detour": detour
@@ -1884,6 +1884,28 @@ pub struct RelayOutboundSpec {
   pub outbound: Value,
   pub bypass_tun: bool,
   pub label: String,
+}
+
+#[cfg(any(desktop, mobile, test))]
+pub(crate) fn proxy_matches_relay_endpoint(resolved: &str, relay_spec: &RelayOutboundSpec) -> bool {
+  let Ok(parsed) = Url::parse(resolved) else {
+    return false;
+  };
+  let Some(host) = parsed.host_str() else {
+    return false;
+  };
+  let Some(port) = parsed.port_or_known_default() else {
+    return false;
+  };
+  let Some(relay_host) = relay_spec.outbound.get("server").and_then(val_as_str) else {
+    return false;
+  };
+  let Some(relay_port) = relay_spec.outbound.get("server_port").and_then(val_as_u16) else {
+    return false;
+  };
+  host.trim_matches(['[', ']'])
+    .eq_ignore_ascii_case(relay_host.trim_matches(['[', ']']))
+    && port == relay_port
 }
 
 #[derive(Debug, Clone)]
@@ -2496,6 +2518,11 @@ mod desktop_runtime {
   static CONFIG_SEQ: AtomicU64 = AtomicU64::new(1);
   static SHUTDOWN_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+  static ACTIVE_BYPASS_REQUIRED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+  static LAST_ROUTE_FINGERPRINT: OnceLock<
+    Mutex<Option<(Option<std::net::IpAddr>, Option<std::net::IpAddr>, Option<std::net::IpAddr>)>>,
+  > = OnceLock::new();
   static WATCHDOG_STARTED: OnceLock<()> = OnceLock::new();
   static CHILD_STATE: OnceLock<Mutex<Option<ManagedChild>>> = OnceLock::new();
   static POOL_LOCAL_URLS: OnceLock<std::sync::RwLock<HashMap<String, Vec<PoolLocalNode>>>> =
@@ -2840,6 +2867,12 @@ mod desktop_runtime {
 
   pub fn shutdown_all() {
     SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+    ACTIVE_BYPASS_REQUIRED.store(false, Ordering::Relaxed);
+    if let Some(lock) = LAST_ROUTE_FINGERPRINT.get() {
+      if let Ok(mut guard) = lock.lock() {
+        *guard = None;
+      }
+    }
     if let Some(lock) = CHILD_STATE.get() {
       if let Ok(mut guard) = lock.lock() {
         if let Some(mut managed) = guard.take() {
@@ -3042,6 +3075,46 @@ mod desktop_runtime {
     Ok(dir)
   }
 
+  fn probe_default_route_fingerprint(
+  ) -> (Option<std::net::IpAddr>, Option<std::net::IpAddr>, Option<std::net::IpAddr>) {
+    let probe = |bind: &str, target: &str| -> Option<std::net::IpAddr> {
+      let sock = std::net::UdpSocket::bind(bind).ok()?;
+      sock.connect(target).ok()?;
+      sock.local_addr().ok().map(|a| a.ip())
+    };
+    (
+      probe("0.0.0.0:0", "1.1.1.1:53"),
+      probe("0.0.0.0:0", "223.5.5.5:53"),
+      probe("[::]:0", "[2606:4700:4700::1111]:53"),
+    )
+  }
+
+  pub fn has_bypass_route_changed() -> bool {
+    if SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
+      || !ACTIVE_BYPASS_REQUIRED.load(Ordering::Relaxed)
+    {
+      return false;
+    }
+    let alive = CHILD_STATE
+      .get()
+      .and_then(|lock| {
+        lock.lock().ok().map(|mut guard| {
+          guard
+            .as_mut()
+            .is_some_and(|m| matches!(m.child.try_wait(), Ok(None)))
+        })
+      })
+      .unwrap_or(false);
+    if !alive {
+      return false;
+    }
+    let current = probe_default_route_fingerprint();
+    let prev = LAST_ROUTE_FINGERPRINT
+      .get()
+      .and_then(|lock| lock.lock().ok().and_then(|g| *g));
+    prev.is_some_and(|p| p != current)
+  }
+
   fn detect_physical_bypass_interface() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -3214,8 +3287,17 @@ mod desktop_runtime {
       || chained_specs
         .iter()
         .any(|cs| cs.relay_override.as_ref().is_some_and(|r| r.bypass_tun));
+    ACTIVE_BYPASS_REQUIRED.store(any_bypass, Ordering::Relaxed);
+    let route_fp = if any_bypass {
+      Some(probe_default_route_fingerprint())
+    } else {
+      None
+    };
     let bypass_iface = if any_bypass {
-      detect_physical_bypass_interface()
+      tokio::task::spawn_blocking(detect_physical_bypass_interface)
+        .await
+        .ok()
+        .flatten()
     } else {
       None
     };
@@ -3262,6 +3344,10 @@ mod desktop_runtime {
       if let Ok(mut guard) = lock.lock() {
         if let Some(ref mut existing) = *guard {
           if existing.config_hash == next_hash && matches!(existing.child.try_wait(), Ok(None)) {
+            let fp_lock = LAST_ROUTE_FINGERPRINT.get_or_init(|| Mutex::new(None));
+            if let Ok(mut fp_guard) = fp_lock.lock() {
+              *fp_guard = route_fp;
+            }
             return Ok(());
           }
         }
@@ -3447,6 +3533,12 @@ mod desktop_runtime {
       let _ = old.child.kill();
       let _ = old.child.wait();
       let _ = std::fs::remove_file(&old.config_path);
+    }
+    {
+      let fp_lock = LAST_ROUTE_FINGERPRINT.get_or_init(|| Mutex::new(None));
+      if let Ok(mut fp_guard) = fp_lock.lock() {
+        *fp_guard = route_fp;
+      }
     }
     ensure_watchdog_started();
 
@@ -3769,9 +3861,9 @@ mod desktop_runtime {
     progress: Option<&PoolTestProgressCtx>,
   ) -> Result<Vec<(String, String, Result<(u64, String), String>)>, String> {
     const PROBE_URLS: [&str; 3] = [
-      "http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
-      "http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
-      "http%3A%2F%2Fconnectivitycheck.gstatic.com%2Fgenerate_204",
+      "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
+      "https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
+      "https%3A%2F%2Fconnectivitycheck.gstatic.com%2Fgenerate_204",
     ];
 
     let rt_dir = runtime_dir(app)?;
@@ -4130,15 +4222,266 @@ mod desktop_runtime {
     test_subscription_nodes_temp_with_progress(app, nodes, bypass_tun, enable_ipv6, target_url, None)
       .await
   }
+
+  async fn run_chained_proxy_test_batch(
+    app: &AppHandle,
+    bin: &PathBuf,
+    relay_spec: &RelayOutboundSpec,
+    batch: &[(String, String)],
+    bypass_iface: Option<&str>,
+    enable_ipv6: bool,
+    target_url: Option<&str>,
+    progress: Option<&PoolTestProgressCtx>,
+    emit_progress: bool,
+  ) -> Result<Vec<(String, Result<(u64, String), String>)>, String> {
+    let rt_dir = runtime_dir(app)?;
+    let ports = allocate_free_ports(batch.len())?;
+    let chain_specs: Vec<ChainedAccountSpec> = batch
+      .iter()
+      .enumerate()
+      .map(|(idx, (_, resolved))| ChainedAccountSpec {
+        account_uuid: format!("pool-probe-{idx}"),
+        landing_url: resolved.clone(),
+        relay_override: None,
+      })
+      .collect();
+    let chained_entries: Vec<(u16, &ChainedAccountSpec)> = ports
+      .iter()
+      .copied()
+      .zip(chain_specs.iter())
+      .collect();
+    let cfg_json = build_singbox_config_full(
+      &[],
+      Some(relay_spec),
+      None,
+      &chained_entries,
+      bypass_iface,
+      enable_ipv6,
+    );
+    let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cfg_path = rt_dir.join(format!("sing-box-chain-test-{seq}.json"));
+    let cfg_bytes = serde_json::to_vec_pretty(&cfg_json)
+      .map_err(|e| format!("序列化链式测速配置失败: {e}"))?;
+    std::fs::write(&cfg_path, cfg_bytes)
+      .map_err(|e| format!("写入链式测速配置失败: {e}"))?;
+
+    let mut child = match spawn_singbox_process(bin, &cfg_path) {
+      Ok(c) => c,
+      Err(err) => {
+        let _ = std::fs::remove_file(&cfg_path);
+        return Err(err);
+      }
+    };
+    if let Err(err) = wait_ports_ready(&ports, &mut child).await {
+      let _ = child.kill();
+      let _ = child.wait();
+      let _ = std::fs::remove_file(&cfg_path);
+      return Err(err);
+    }
+    let _drainer = spawn_stderr_drainer(&mut child, false);
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut tasks = Vec::with_capacity(batch.len());
+    let bypass_tag = if bypass_iface.is_some() {
+      "（已绕过 TUN）"
+    } else {
+      ""
+    };
+    for ((raw, _), port) in batch.iter().zip(ports.iter().copied()) {
+      let raw_owned = raw.clone();
+      let target_owned = target_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let relay_label = relay_spec.label.clone();
+      let suffix = bypass_tag.to_string();
+      let permit_sem = std::sync::Arc::clone(&sem);
+      let app_item = app.clone();
+      let progress_item = progress.cloned();
+      tasks.push(tokio::spawn(async move {
+        let _permit = permit_sem.acquire_owned().await;
+        let local_proxy = format!("http://127.0.0.1:{port}");
+        let outcome =
+          crate::platform::test_proxy_node_for_target(&local_proxy, target_owned.as_deref())
+            .await
+            .and_then(|res| {
+              if res.ok {
+                Ok((
+                  res.latency_ms,
+                  format!("{} · 经前置({relay_label}){suffix}", res.message),
+                ))
+              } else {
+                Err(format!("{} · 经前置({relay_label})", res.message))
+              }
+            });
+        if emit_progress {
+          emit_pool_test_item(
+            &app_item,
+            progress_item.as_ref(),
+            "manual:",
+            &raw_owned,
+            &outcome,
+          );
+        }
+        (raw_owned, outcome)
+      }));
+    }
+    let mut results = Vec::with_capacity(tasks.len());
+    for t in tasks {
+      if let Ok(item) = t.await {
+        results.push(item);
+      }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&cfg_path);
+    Ok(results)
+  }
+
+  pub async fn test_chained_proxies_temp_with_progress(
+    app: &AppHandle,
+    relay_spec: &RelayOutboundSpec,
+    proxies: &[(String, String)],
+    enable_ipv6: bool,
+    target_url: Option<&str>,
+    progress: Option<&PoolTestProgressCtx>,
+  ) -> Result<Vec<(String, Result<(u64, String), String>)>, String> {
+    if proxies.is_empty() {
+      return Ok(Vec::new());
+    }
+    let mut chainable: Vec<(String, String)> = Vec::new();
+    let mut direct_items: Vec<(String, String)> = Vec::new();
+    for (raw, resolved) in proxies {
+      let is_local = Url::parse(resolved)
+        .ok()
+        .and_then(|u| u.host_str().map(crate::proxy_bridge::is_loopback_or_private_host))
+        .unwrap_or(false);
+      let is_self_relay = super::proxy_matches_relay_endpoint(resolved, relay_spec);
+      if !is_local
+        && !is_self_relay
+        && build_manual_proxy_outbound(resolved, "check", Some("out_relay"), None).is_ok()
+      {
+        chainable.push((raw.clone(), resolved.clone()));
+      } else {
+        direct_items.push((raw.clone(), resolved.clone()));
+      }
+    }
+
+    let mut results: Vec<(String, Result<(u64, String), String>)> =
+      Vec::with_capacity(proxies.len());
+    for (raw, resolved) in direct_items {
+      let outcome = crate::platform::test_proxy_node_for_target(&resolved, target_url)
+        .await
+        .and_then(|res| {
+          if res.ok {
+            Ok((res.latency_ms, res.message))
+          } else {
+            Err(res.message)
+          }
+        });
+      emit_pool_test_item(app, progress, "manual:", &raw, &outcome);
+      results.push((raw, outcome));
+    }
+
+    if chainable.is_empty() {
+      return Ok(results);
+    }
+    let bin = resolve_singbox_binary()?;
+    let bypass_iface = if relay_spec.bypass_tun {
+      tokio::task::spawn_blocking(detect_physical_bypass_interface)
+        .await
+        .ok()
+        .flatten()
+    } else {
+      None
+    };
+
+    for batch in chainable.chunks(20) {
+      let mut batch_res = match run_chained_proxy_test_batch(
+        app,
+        &bin,
+        relay_spec,
+        batch,
+        bypass_iface.as_deref(),
+        enable_ipv6,
+        target_url,
+        progress,
+        true,
+      )
+      .await
+      {
+        Ok(res) => res,
+        Err(_) => {
+          let mut direct_batch_res = Vec::with_capacity(batch.len());
+          for (raw, resolved) in batch {
+            let outcome = crate::platform::test_proxy_node_for_target(resolved, target_url)
+              .await
+              .and_then(|res| {
+                if res.ok {
+                  Ok((res.latency_ms, res.message))
+                } else {
+                  Err(res.message)
+                }
+              });
+            emit_pool_test_item(app, progress, "manual:", raw, &outcome);
+            direct_batch_res.push((raw.clone(), outcome));
+          }
+          results.extend(direct_batch_res);
+          continue;
+        }
+      };
+      if bypass_iface.is_some() {
+        let failed_raws: HashSet<String> = batch_res
+          .iter()
+          .filter_map(|(raw, r)| r.is_err().then_some(raw.clone()))
+          .collect();
+        if !failed_raws.is_empty() {
+          let retry_batch: Vec<(String, String)> = batch
+            .iter()
+            .filter(|(raw, _)| failed_raws.contains(raw))
+            .cloned()
+            .collect();
+          if let Ok(fallback_res) = run_chained_proxy_test_batch(
+            app,
+            &bin,
+            relay_spec,
+            &retry_batch,
+            None,
+            enable_ipv6,
+            target_url,
+            None,
+            false,
+          )
+          .await
+          {
+            let fb_ok: HashMap<String, (u64, String)> = fallback_res
+              .into_iter()
+              .filter_map(|(raw, r)| r.ok().map(|v| (raw, v)))
+              .collect();
+            for (raw, res) in &mut batch_res {
+              if res.is_err() {
+                if let Some(ok_val) = fb_ok.get(raw) {
+                  *res = Ok(ok_val.clone());
+                }
+              }
+            }
+          }
+        }
+      }
+      results.extend(batch_res);
+    }
+    Ok(results)
+  }
 }
 
 #[cfg(desktop)]
 #[allow(unused_imports)]
 pub use desktop_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
-  get_skipped_pool_node_reason, is_managed_local_port, is_runtime_alive, probe_chained_proxy_temp,
-  probe_subscription_node_temp, recent_runtime_stderr_hint, shutdown_all, sync_pools, sync_runtime,
-  test_subscription_nodes_temp, test_subscription_nodes_temp_with_progress,
+  get_skipped_pool_node_reason, has_bypass_route_changed, is_managed_local_port, is_runtime_alive,
+  probe_chained_proxy_temp, probe_subscription_node_temp, recent_runtime_stderr_hint, shutdown_all,
+  sync_pools, sync_runtime, test_chained_proxies_temp_with_progress, test_subscription_nodes_temp,
+  test_subscription_nodes_temp_with_progress,
 };
 
 #[cfg(not(any(desktop, mobile)))]
@@ -4172,8 +4515,8 @@ pub use mobile_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
   get_skipped_pool_node_reason, is_managed_local_port, is_runtime_alive, last_sync_error,
   probe_chained_proxy_temp, probe_subscription_node_temp, shutdown_all, sync_runtime,
-  sync_runtime_with_options, test_subscription_nodes_temp, update_android_bypass_network,
-  validate_subscription_nodes,
+  sync_runtime_with_options, test_chained_proxies_temp_with_progress, test_subscription_nodes_temp,
+  update_android_bypass_network, validate_subscription_nodes,
 };
 
 #[cfg(not(desktop))]
@@ -4207,6 +4550,18 @@ pub async fn probe_chained_proxy_temp(
   _entry_url: &str,
   _enable_ipv6: bool,
 ) -> Result<crate::platform::ProxyTestResult, String> {
+  Err("当前平台不支持内置 sing-box 二级链式代理测试".to_string())
+}
+
+#[cfg(not(any(desktop, mobile)))]
+pub async fn test_chained_proxies_temp_with_progress(
+  _app: &tauri::AppHandle,
+  _relay_spec: &RelayOutboundSpec,
+  _proxies: &[(String, String)],
+  _enable_ipv6: bool,
+  _target_url: Option<&str>,
+  _progress: Option<&PoolTestProgressCtx>,
+) -> Result<Vec<(String, Result<(u64, String), String>)>, String> {
   Err("当前平台不支持内置 sing-box 二级链式代理测试".to_string())
 }
 
@@ -4504,7 +4859,7 @@ default            192.168.1.1        UGScIg                en0
 
     let mobile_direct_v4 = build_dns_block_with_mode("direct", false, true, false);
     assert_eq!(mobile_direct_v4["final"], json!("direct_dns"));
-    assert_eq!(mobile_direct_v4["servers"][0]["type"], json!("udp"));
+    assert_eq!(mobile_direct_v4["servers"][0]["type"], json!("https"));
     assert_eq!(mobile_direct_v4["servers"][0]["server"], json!("223.5.5.5"));
     assert_eq!(mobile_direct_v4["servers"][0]["detour"], json!("direct"));
 

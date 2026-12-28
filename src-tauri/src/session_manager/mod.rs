@@ -3054,6 +3054,10 @@ impl SessionManager {
           preferred_idx,
           dynamic_rotating,
         )?;
+        crate::proxy_bridge::set_account_pool_skip_system_proxy(
+          &account.uuid,
+          account.proxy_skip_system_proxy,
+        );
         return Ok(Some(local_url));
       }
       if let Some(err) = crate::singbox_sidecar::last_sync_error() {
@@ -3155,6 +3159,10 @@ impl SessionManager {
           urls,
           preferred_idx,
           dynamic_rotating,
+        );
+        crate::proxy_bridge::set_account_pool_skip_system_proxy(
+          &acc.uuid,
+          acc.proxy_skip_system_proxy,
         );
       } else {
         crate::proxy_bridge::update_account_pool_route_if_present(

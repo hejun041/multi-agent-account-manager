@@ -4622,6 +4622,11 @@ impl SessionManager {
         if let Ok(handle) = network_handle.trim().parse::<u64>() {
           crate::singbox_sidecar::update_android_bypass_network(handle);
         }
+        let mgr = Arc::clone(self);
+        let app_e = app.clone();
+        tauri::async_runtime::spawn(async move {
+          let _ = mgr.sync_singbox_runtime(&app_e).await;
+        });
       }
       MobileSessionEvent::DesktopActionRequested {
         switch_seq,

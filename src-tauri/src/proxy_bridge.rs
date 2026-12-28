@@ -108,6 +108,7 @@ pub struct PoolRouteState {
   pub pinned_index: usize,
   pub manual_pinned: bool,
   pub dynamic_rotating: bool,
+  pub skip_system_proxy: bool,
   pub rr_cursor: usize,
   pub fail_counts: Vec<u8>,
   pub cooldown_until: Vec<Option<Instant>>,
@@ -134,6 +135,7 @@ impl PoolRouteState {
       pinned_index,
       manual_pinned,
       dynamic_rotating,
+      skip_system_proxy: false,
       rr_cursor: pinned_index,
     }
   }
@@ -542,6 +544,31 @@ pub fn update_account_pool_route_if_present(
   };
 }
 
+pub fn set_account_pool_skip_system_proxy(account_uuid: &str, skip_system_proxy: bool) {
+  let Some(map) = POOL_ACCOUNT_MAP.get() else {
+    return;
+  };
+  let state_arc = {
+    let Ok(guard) = map.lock() else {
+      return;
+    };
+    let Some((_, state_arc, _, _, _)) = guard.get(account_uuid) else {
+      return;
+    };
+    Arc::clone(state_arc)
+  };
+  match state_arc.try_write() {
+    Ok(mut w) => w.skip_system_proxy = skip_system_proxy,
+    Err(_) => {
+      let state_clone = Arc::clone(&state_arc);
+      tauri::async_runtime::spawn(async move {
+        let mut w = state_clone.write().await;
+        w.skip_system_proxy = skip_system_proxy;
+      });
+    }
+  };
+}
+
 fn format_connect_target(clean_host: &str, target_port: u16) -> String {
   if clean_host.contains(':') {
     format!("[{clean_host}]:{target_port}")
@@ -578,7 +605,7 @@ fn is_socks5_scheme(scheme: &str) -> bool {
   matches!(scheme.to_ascii_lowercase().as_str(), "socks5" | "socks5h" | "socks")
 }
 
-fn is_loopback_or_private_host(host: &str) -> bool {
+pub(crate) fn is_loopback_or_private_host(host: &str) -> bool {
   let clean = host.trim().trim_matches(['[', ']']);
   if clean.eq_ignore_ascii_case("localhost") || clean.ends_with(".local") {
     return true;
@@ -1058,15 +1085,14 @@ pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url], dynamic_rotating: b
   }
 }
 
-fn needs_local_bridge(proxy: &url::Url, skip_system_proxy: bool) -> bool {
+fn needs_local_bridge(proxy: &url::Url, _skip_system_proxy: bool) -> bool {
   match proxy.scheme() {
     "http" => {
       !proxy.username().is_empty()
         || proxy.password().is_some()
-        || (!skip_system_proxy
-          && proxy
-            .host_str()
-            .is_some_and(|h| !is_loopback_or_private_host(h)))
+        || proxy
+          .host_str()
+          .is_some_and(|h| !is_loopback_or_private_host(h))
     }
     "https" | "socks" | "socks5" | "socks5h" => true,
     _ => false,
@@ -2001,9 +2027,9 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   let version = parts.next().unwrap_or("HTTP/1.1");
   let extra_bytes = &buf[head_end..];
 
-  let (candidates, proxies_snapshot) = {
+  let (candidates, proxies_snapshot, skip_system_proxy) = {
     let mut guard = state.write().await;
-    (guard.candidate_indices(), guard.proxies.clone())
+    (guard.candidate_indices(), guard.proxies.clone(), guard.skip_system_proxy)
   };
 
   if candidates.is_empty() {
@@ -2026,7 +2052,14 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
     };
     let res = tokio::time::timeout(
       attempt_timeout,
-      connect_upstream_for_request(upstream, head_str, method, target, version, false),
+      connect_upstream_for_request(
+        upstream,
+        head_str,
+        method,
+        target,
+        version,
+        skip_system_proxy,
+      ),
     )
     .await;
     match res {
@@ -2164,6 +2197,18 @@ mod tests {
     let mut pong = [0u8; 4];
     stream.read_exact(&mut pong).await.unwrap();
     assert_eq!(&pong, b"PONG");
+  }
+
+  #[tokio::test]
+  async fn plain_public_http_direct_bridge_is_not_rewrapped_by_default_resolver() {
+    let upstream = url::Url::parse("http://203.0.113.10:8080").unwrap();
+    let default_local = resolve_local_http_proxy(&upstream).unwrap();
+    let direct_local = resolve_local_http_proxy_direct(&upstream).unwrap();
+    assert_eq!(direct_local.scheme(), "http");
+    assert_eq!(direct_local.host_str(), Some("127.0.0.1"));
+    assert_ne!(default_local.port(), direct_local.port());
+    let rewrapped = resolve_local_http_proxy(&direct_local).unwrap();
+    assert_eq!(rewrapped, direct_local);
   }
 
   #[tokio::test]

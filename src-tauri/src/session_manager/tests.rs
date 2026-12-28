@@ -136,6 +136,10 @@
     for allowed in [
       "https://api.notion.com/v1/oauth/authorize?client_id=abc&redirect_uri=https://muse.ai/cb&response_type=code",
       "https://github.com/login/oauth/authorize?client_id=123&scope=repo",
+      "https://github.com/apps/meta-muse/installations/new?state=xyz",
+      "https://github.com/login?return_to=%2Fapps%2Fmeta-muse%2Finstallations%2Fnew",
+      "https://github.com/settings/installations/12345",
+      "https://github.com/sessions/two-factor/app",
       "https://slack.com/oauth/v2/authorize?client_id=456&state=xyz",
       "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=789&response_type=code&redirect_uri=https://muse.ai/cb",
       "https://connect.pipedream.com/oauth/start?token=t1",

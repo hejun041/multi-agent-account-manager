@@ -1091,12 +1091,24 @@ export interface LotteryPublicWinner {
   prizeKind: string;
 }
 
+export interface LotteryRoundEntry {
+  round: LotteryRound;
+  previewMode?: boolean;
+  needEmailBind: boolean;
+  joined: boolean;
+  eligible: boolean;
+  ineligibleReason: string;
+  myWin: LotteryWinItem | null;
+  winners: LotteryPublicWinner[];
+}
+
 export interface LotteryCurrentPayload {
   loggedIn: boolean;
   previewMode?: boolean;
   needEmailBind: boolean;
   unclaimedCount?: number;
   round: LotteryRound | null;
+  rounds?: LotteryRoundEntry[];
   joined: boolean;
   eligible: boolean;
   ineligibleReason: string;

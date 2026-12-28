@@ -1245,6 +1245,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if host == "accounts.google.com" || host.hasSuffix(".accounts.google.com") {
       return false
     }
+    var hasGithubFlowParam = false
     if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
        let items = comps.queryItems {
       let keys = Set(items.map(\.name))
@@ -1252,11 +1253,28 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         || (keys.contains("response_type") && keys.contains("redirect_uri")) {
         return true
       }
+      hasGithubFlowParam = !keys.isDisjoint(with: ["state", "setup_action", "installation_id", "return_to"])
     }
     let path = url.path.lowercased()
-    let oauthPaths = ["/oauth", "/authorize", "/consent", "/connect/", "/connectors/", "/mcp/oauth", "/sso", "/login/oauth", "/dialog/oauth"]
+    let oauthPaths = [
+      "/oauth", "/authorize", "/consent", "/connect/", "/connectors/", "/mcp/oauth",
+      "/sso", "/login/oauth", "/dialog/oauth", "/installations", "/login/device",
+      "/sessions/two-factor", "/sessions/verified-device",
+    ]
     if oauthPaths.contains(where: { path.contains($0) }) {
       return true
+    }
+    if host == "github.com" || host.hasSuffix(".github.com") {
+      if path == "/login"
+        || path.hasPrefix("/login/")
+        || path == "/session"
+        || path.hasPrefix("/sessions/")
+        || path.hasPrefix("/settings/installations")
+        || path.hasPrefix("/settings/connections")
+        || (path.hasPrefix("/apps/") && path.contains("/installations"))
+        || (hasGithubFlowParam && (path.hasPrefix("/apps/") || path.hasPrefix("/login"))) {
+        return true
+      }
     }
     let brokerHosts = [
       "pipedream.com", "composio.dev", "nango.dev", "merge.dev", "paragon.com", "smithery.ai",

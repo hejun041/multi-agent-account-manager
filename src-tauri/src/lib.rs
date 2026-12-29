@@ -3475,6 +3475,62 @@ async fn sync_group_message_reply(
 }
 
 #[tauri::command]
+async fn delete_group_message(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  msg_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以删除群聊消息".to_string());
+  }
+  mgr.delete_group_message(&app, group_id, msg_id).await
+}
+
+#[tauri::command]
+async fn edit_and_resend_group_message(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  msg_id: String,
+  new_content: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以编辑重发群聊消息".to_string());
+  }
+  mgr.edit_and_resend_group_message(&app, group_id, msg_id, new_content).await
+}
+
+#[tauri::command]
+async fn search_group_messages(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  query: String,
+  limit: Option<usize>,
+) -> Result<Vec<crate::storage::GroupChatMessage>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可执行该操作".to_string());
+  }
+  mgr.search_group_messages(group_id, query, limit).await
+}
+
+#[tauri::command]
+async fn reconcile_group_unconfirmed_messages(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: Option<String>,
+) -> Result<usize, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可执行该操作".to_string());
+  }
+  mgr.reconcile_group_unconfirmed_messages(&app, group_id).await
+}
+
+#[tauri::command]
 async fn clear_group_messages(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -4725,6 +4781,10 @@ pub fn run() {
       stage_dropped_attachment_chunk,
       apply_studio_workflow_from_chat,
       sync_group_message_reply,
+      delete_group_message,
+      edit_and_resend_group_message,
+      search_group_messages,
+      reconcile_group_unconfirmed_messages,
       clear_group_messages,
       start_group_new_topic,
       update_group_knowledge,

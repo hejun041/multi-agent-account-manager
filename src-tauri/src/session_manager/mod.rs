@@ -56,7 +56,7 @@ const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 #[cfg(windows)]
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 2;
 #[cfg(all(desktop, not(windows)))]
-const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
+const GROUP_MAX_CONCURRENT_WORKERS: usize = 4;
 #[cfg(desktop)]
 const MAX_CONCURRENT_PREWARMS: usize = 3;
 
@@ -258,11 +258,11 @@ struct ActiveSessionSlot {
 
 #[cfg_attr(not(desktop), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AccountQuotaEval {
-  depleted: bool,
-  sticky_ok: bool,
-  tier: u8,
-  effective_used_pct: u8,
+pub(crate) struct AccountQuotaEval {
+  pub(crate) depleted: bool,
+  pub(crate) sticky_ok: bool,
+  pub(crate) tier: u8,
+  pub(crate) effective_used_pct: u8,
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -280,7 +280,7 @@ fn is_quota_value_low(val: &str) -> bool {
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
-fn evaluate_account_quota(acc: &AccountRecord) -> AccountQuotaEval {
+pub(crate) fn evaluate_account_quota(acc: &AccountRecord) -> AccountQuotaEval {
   if let Some(d) = &acc.quota_detail {
     let plan_used = d.plan_used_percent.map(|p| p.min(100));
     let plan_val = d.plan_value.as_str();
@@ -1216,6 +1216,7 @@ pub struct SessionManager {
   pub(crate) im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
+  group_stop_notifiers: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
   in_flight_protocol_muse: std::sync::Mutex<HashMap<AccountKey, usize>>,
   pub(crate) inner: Mutex<InnerState>,
 }
@@ -1399,6 +1400,7 @@ impl SessionManager {
       im_channels,
       self_hosted_rt,
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
+      group_stop_notifiers: std::sync::Mutex::new(HashMap::new()),
       in_flight_protocol_muse: std::sync::Mutex::new(HashMap::new()),
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
@@ -1477,13 +1479,42 @@ impl SessionManager {
   }
 
   pub(super) fn bump_group_stop_version(&self, group_id: &str) -> u64 {
-    let mut map = self
-      .group_stop_versions
+    let next = {
+      let mut map = self
+        .group_stop_versions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      let next = map.get(group_id).copied().unwrap_or(0).saturating_add(1);
+      map.insert(group_id.to_string(), next);
+      next
+    };
+    let mut notifiers = self
+      .group_stop_notifiers
       .lock()
       .unwrap_or_else(|e| e.into_inner());
-    let next = map.get(group_id).copied().unwrap_or(0).saturating_add(1);
-    map.insert(group_id.to_string(), next);
+    match notifiers.get(group_id) {
+      Some(tx) => {
+        let _ = tx.send(next);
+      }
+      None => {
+        let (tx, _) = tokio::sync::watch::channel(next);
+        notifiers.insert(group_id.to_string(), tx);
+      }
+    }
     next
+  }
+
+  pub(super) fn subscribe_group_stop(&self, group_id: &str) -> tokio::sync::watch::Receiver<u64> {
+    let cur = self.group_stop_version(group_id);
+    let mut notifiers = self
+      .group_stop_notifiers
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    let tx = notifiers
+      .entry(group_id.to_string())
+      .or_insert_with(|| tokio::sync::watch::channel(cur).0);
+    let rx = tx.subscribe();
+    rx
   }
 
   pub(crate) async fn acquire_account_protocol_channel(
@@ -2830,6 +2861,10 @@ impl SessionManager {
     static SNAPSHOT_STATE_VERSION: std::sync::atomic::AtomicU64 =
       std::sync::atomic::AtomicU64::new(1);
 
+    let mut settings_snap = locked.store.settings.clone();
+    settings_snap.webdav.last_sync_status =
+      crate::self_hosted_sync::sanitize_sync_error_message(&settings_snap.webdav.last_sync_status);
+
     ManagerSnapshot {
       state_version: SNAPSHOT_STATE_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
       platform: current_platform_name(),
@@ -2844,7 +2879,7 @@ impl SessionManager {
       conflicts: locked.conflicts.clone(),
       notice: locked.notice.clone(),
       modal_active: locked.modal_active,
-      settings: locked.store.settings.clone(),
+      settings: settings_snap,
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
       group_chats: locked.store.group_chats.clone(),
@@ -5035,4 +5070,5 @@ struct DesktopProbeResult {
   quota_detail: Option<QuotaDetail>,
   pending_hotkey: Option<u8>,
   video_limit_hit: bool,
+  video_limit_reason: Option<String>,
 }

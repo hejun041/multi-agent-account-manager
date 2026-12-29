@@ -3563,20 +3563,63 @@ impl SessionManager {
             .await
           } else if key.provider_id.is_muse() {
             let prompt_to_send = context_prompt.as_deref().unwrap_or(&content);
+            let (auto_sw_enabled, max_switches) = mgr.muse_video_switch_config().await;
+            let mut tried_uuids: HashSet<String> = HashSet::from([key.uuid.clone()]);
+            let mut switch_count = 0u8;
+            if auto_sw_enabled && crate::protocol_muse::is_likely_muse_video_prompt(&content) {
+              if let Some(reason) = mgr.muse_video_quota_unavailable_reason(&key.uuid).await {
+                if let Some((next_key, next_alias)) = mgr
+                  .pick_next_muse_video_fallback(&key.uuid, &tried_uuids, true)
+                  .await
+                {
+                  tried_uuids.insert(next_key.uuid.clone());
+                  let next_cookie = mgr
+                    .read_protocol_cookie_header_for_key(&app_handle, &next_key)
+                    .await
+                    .unwrap_or_default();
+                  if !next_cookie.trim().is_empty() {
+                    let next_proxy = {
+                      let locked = mgr.inner.lock().await;
+                      locked
+                        .store
+                        .accounts
+                        .iter()
+                        .find(|a| a.provider_id == next_key.provider_id && a.uuid == next_key.uuid)
+                        .and_then(|a| {
+                          SessionManager::resolve_account_effective_proxy(&locked.store, a)
+                            .ok()
+                            .flatten()
+                        })
+                    };
+                    switch_count = switch_count.saturating_add(1);
+                    let _ = prog_tx.send(format!(
+                      "当前账号{reason}，按实时额度自动切换至 {next_alias} 发送..."
+                    ));
+                    effective_key = next_key;
+                    effective_proxy_url = next_proxy;
+                    effective_cookie_header = next_cookie;
+                    switched_from_alias = Some(orig_alias.clone());
+                    switched_to_alias = Some(next_alias);
+                  }
+                }
+              }
+            }
+            let _switched_channel_guard = if effective_key != key {
+              Some(mgr.acquire_account_protocol_channel(&effective_key).await)
+            } else {
+              None
+            };
             let mut muse_res = mgr
               .send_muse_protocol_with_tracking(
-                &key,
-                proxy_url.as_ref(),
-                &cookie_header,
+                &effective_key,
+                effective_proxy_url.as_ref(),
+                &effective_cookie_header,
                 prompt_to_send,
                 &attachments,
                 Some(prog_tx.clone()),
                 None,
               )
               .await;
-            let (auto_sw_enabled, max_switches) = mgr.muse_video_switch_config().await;
-            let mut tried_uuids: HashSet<String> = HashSet::from([key.uuid.clone()]);
-            let mut switch_count = 0u8;
             loop {
               let resolved_muse = auto_resolve_protocol_approvals(
                 &effective_key.provider_id,

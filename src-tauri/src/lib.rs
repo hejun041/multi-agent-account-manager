@@ -1691,6 +1691,21 @@ async fn check_accounts_proxy_health(
   mgr.check_accounts_proxy_health(&provider_id).await
 }
 
+#[cfg(desktop)]
+#[tauri::command]
+async fn navigate_account_history(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  account: AccountKey,
+  forward: bool,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以操作网页历史记录".to_string());
+  }
+  mgr.navigate_account_history(&app, &account, forward).await
+}
+
 #[tauri::command]
 async fn reload_account(
   app: AppHandle,
@@ -4728,6 +4743,8 @@ pub fn run() {
       rename_account_group,
       reorder_providers,
       reorder_group_chats,
+      #[cfg(desktop)]
+      navigate_account_history,
       reload_account,
       clear_account_data,
       clear_account_video_cooldown,

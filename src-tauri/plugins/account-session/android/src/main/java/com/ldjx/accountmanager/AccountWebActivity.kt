@@ -79,6 +79,8 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var headerTitleView: TextView
     private lateinit var backBtn: Button
     private lateinit var desktopModeBtn: Button
+    private lateinit var historyBackBtn: Button
+    private lateinit var historyForwardBtn: Button
     private lateinit var refreshBtn: Button
     private lateinit var closePopupBtn: Button
     private lateinit var mainWebContainer: FrameLayout
@@ -1461,9 +1463,32 @@ class AccountWebActivity : AppCompatActivity() {
             }
         }
 
+        fun historyButton(steps: Int) = Button(this).apply {
+            text = if (steps < 0) "←" else "→"
+            textSize = 19f
+            setTextColor(btnTextColor)
+            setBackgroundResource(android.R.drawable.list_selector_background)
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(48))
+            setOnClickListener {
+                val target = popupWebView ?: mainWebView ?: return@setOnClickListener
+                if (target.canGoBackOrForward(steps)) target.goBackOrForward(steps)
+            }
+        }
+        historyBackBtn = historyButton(-1)
+        historyForwardBtn = historyButton(1)
+
+        // Leave room for the account title on narrow screens.
+        for (button in listOf(backBtn, desktopModeBtn, refreshBtn)) {
+            button.minWidth = dp(48)
+            button.minimumWidth = dp(48)
+            button.setPadding(dp(8), 0, dp(8), 0)
+        }
         topBar.addView(backBtn)
         topBar.addView(headerTitleView)
         topBar.addView(desktopModeBtn)
+        topBar.addView(historyBackBtn)
+        topBar.addView(historyForwardBtn)
         topBar.addView(refreshBtn)
 
         val contentFrame = FrameLayout(this).apply {
@@ -1723,6 +1748,8 @@ class AccountWebActivity : AppCompatActivity() {
         isConnectorOAuthMain = false
         backBtn.text = AccountSessionLanguage.text("← 账号", "← Accounts")
         updateDesktopModeButtonLabel()
+        historyBackBtn.contentDescription = AccountSessionLanguage.text("网页后退", "Go back")
+        historyForwardBtn.contentDescription = AccountSessionLanguage.text("网页前进", "Go forward")
         refreshBtn.text = AccountSessionLanguage.text("刷新", "Refresh")
         closePopupBtn.text = AccountSessionLanguage.text("关闭", "Close")
         downloadOpenBtn.text = AccountSessionLanguage.text("打开", "Open")

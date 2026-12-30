@@ -98,6 +98,31 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  pub async fn navigate_account_history(
+    &self,
+    app: &AppHandle,
+    account: &AccountKey,
+    forward: bool,
+  ) -> Result<(), String> {
+    let label = {
+      let locked = self.inner.lock().await;
+      // Ignore clicks from a toolbar that was replaced during an account switch.
+      let Some(slot) = locked.active_slot.as_ref().filter(|s| s.committed && &s.account_key == account) else {
+        return Ok(());
+      };
+      let Some(entry) = locked.warm_pool.get(account).filter(|e| e.view_instance_id == slot.view_instance_id) else {
+        return Ok(());
+      };
+      entry.webview_label.clone()
+    };
+    if let Some(wv) = app.get_webview(&label) {
+      let script = if forward { "window.history.forward()" } else { "window.history.back()" };
+      wv.eval(script).map_err(|e| format!("网页导航失败: {e}"))?;
+    }
+    Ok(())
+  }
+
+  #[cfg(desktop)]
   #[cfg_attr(not(has_local_extensions), allow(dead_code))]
   pub async fn reload_desktop_webview(
     &self,

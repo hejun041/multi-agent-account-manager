@@ -59,6 +59,7 @@ const APP_COMMANDS: &[&str] = &[
   "rename_account_group",
   "reorder_providers",
   "reorder_group_chats",
+  "navigate_account_history",
   "reload_account",
   "clear_account_data",
   "clear_account_video_cooldown",

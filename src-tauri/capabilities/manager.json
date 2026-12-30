@@ -67,6 +67,7 @@
     "allow-rename-account-group",
     "allow-reorder-providers",
     "allow-reorder-group-chats",
+    "allow-navigate-account-history",
     "allow-reload-account",
     "allow-clear-account-data",
     "allow-clear-account-video-cooldown",

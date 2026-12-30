@@ -208,6 +208,8 @@ export const english = {
   "已限额{0} · 智能切号": "At limit{0} · Smart switch",
   "收起详情面板": "Hide details panel",
   "展开详情面板": "Show details panel",
+  "后退": "Back",
+  "前进": "Forward",
   "刷新网页": "Refresh page",
   "昨天 {0}": "Yesterday {0}",
   "{0}月{1}日 {2}": "{0}/{1} {2}",
